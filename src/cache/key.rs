@@ -173,36 +173,6 @@ fn linker_identity(raw: &[OsString]) -> Vec<u8> {
   .into_bytes()
 }
 
-/// Runs rustc with only `--emit=dep-info` into a scratch directory to learn every file and
-/// environment variable the real compile will read.
-pub fn dep_info_pass(rustc: &Path, raw: &[OsString], inv: &Invocation, scratch: &Path) -> io::Result<DepInfo> {
-  let mut args: Vec<OsString> = Vec::with_capacity(raw.len());
-  let mut i = 0;
-  for arg in split(raw) {
-    let consumed = &raw[i..i + arg.width];
-    i += arg.width;
-    match arg.flag.as_deref() {
-      Some("--emit") | Some("--out-dir") | Some("--json") | Some("--error-format") => {}
-      _ => args.extend(consumed.iter().cloned()),
-    }
-  }
-  args.push("--emit=dep-info".into());
-  args.push("--out-dir".into());
-  args.push(scratch.as_os_str().to_owned());
-
-  let out = Command::new(rustc)
-    .args(&args)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status()?;
-  if !out.success() {
-    return Err(io::Error::other("dep-info pass failed"));
-  }
-  let text = std::fs::read_to_string(scratch.join(format!("{}.d", inv.stem())))?;
-  Ok(parse_dep_info(&text))
-}
-
 /// Feeds a length-prefixed field into the key, so adjacent fields cannot run together.
 fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
   hasher.update(&(bytes.len() as u64).to_le_bytes());

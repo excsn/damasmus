@@ -295,3 +295,33 @@ fn a_build_script_compile_hits_in_a_second_target_dir() {
   );
   assert_eq!(run_bin(&f, "p2"), "generated");
 }
+
+#[test]
+fn a_miss_runs_rustc_once() {
+  let f = fixture();
+  let log = f.root.join("rustc-calls.log");
+  let script = f.root.join("logging-rustc");
+  write(
+    &script,
+    &format!("#!/bin/sh\necho \"$*\" >> {}\nexec rustc \"$@\"\n", log.display()),
+  );
+  std::process::Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+
+  let out = Command::new("cargo")
+    .args(["build", "--offline"])
+    .current_dir(f.root.join("p1"))
+    .env("RUSTC", &script)
+    .env("RUSTC_WRAPPER", DAMASMUS)
+    .env("DAMASMUS_MODE", "local")
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .env("CARGO_TARGET_DIR", f.root.join("p1/target"))
+    .env("CARGO_INCREMENTAL", "0")
+    .output()
+    .unwrap();
+  ok(out);
+  let calls = fs::read_to_string(&log).unwrap();
+  let shared = calls.lines().filter(|l| l.contains("--crate-name shared")).count();
+  assert_eq!(shared, 1, "rustc ran {shared} times for one miss:\n{calls}");
+  assert_eq!(stats(&f).1, 1);
+}

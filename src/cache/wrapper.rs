@@ -12,12 +12,19 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Instant;
 
-/// Whether `damasmus` was started by Cargo as `RUSTC_WRAPPER`: its first argument is a rustc
-/// or a rustc driver rather than a subcommand.
+/// The first arguments that mean a damasmus command rather than a compiler.
+const COMMANDS: &[&str] = &["measure", "dedup", "prune", "cache", "server", "help"];
+
+/// Whether `damasmus` was started by Cargo as `RUSTC_WRAPPER`. Cargo passes the compiler as
+/// the first argument: `rustc` from `PATH` or the path in `RUSTC`, whatever its name.
 pub fn invoked_as_wrapper(args: &[OsString]) -> bool {
   args.get(1).is_some_and(|first| {
+    let text = first.to_string_lossy();
+    if text.starts_with('-') || COMMANDS.contains(&text.as_ref()) {
+      return false;
+    }
     let name = Path::new(first).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    name.starts_with("rustc") || name.starts_with("clippy-driver")
+    name.starts_with("rustc") || name.starts_with("clippy-driver") || Path::new(first).is_file()
   })
 }
 
@@ -93,23 +100,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
   }
 
-  let key = match dep_info_key(&ctx, Path::new(rustc), rustc_args, &inv, &base, &cwd, digests.as_ref()) {
-    Ok((key, dep_info)) => {
-      let env: Vec<String> = dep_info.env.keys().cloned().collect();
-      if serve(&ctx, &key, &out_dir, &names) {
-        let _ = ctx.store.put_manifest(&manifest, &out_dir, &dep_info.files, &env);
-        stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "");
-        super::client::notify(&ctx, &key, true);
-        return 0;
-      }
-      (key, dep_info.files, env)
-    }
-    Err(e) => {
-      stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("key: {e}"));
-      return exec(rustc, rustc_args);
-    }
-  };
-
+  let compile_started = std::time::SystemTime::now();
   let (code, stdout, stderr) = match compile(rustc, rustc_args) {
     Ok(result) => result,
     Err(e) => {
@@ -122,17 +113,48 @@ pub fn run(args: Vec<OsString>) -> i32 {
     stats::record(&ctx.state_dir, Event::Failed, &crate_name, millis, "");
     return code;
   }
-  let (key, files, env) = key;
-  let detail = match ctx.store.put(&key, &out_dir, &names, &stdout, &stderr) {
-    Ok(()) => {
-      let _ = ctx.store.put_manifest(&manifest, &out_dir, &files, &env);
+
+  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &out_dir, &names, &stdout, &stderr, compile_started, digests.as_ref()) {
+    Ok(Some(key)) => {
+      super::client::notify(&ctx, &key, false);
       String::new()
     }
+    Ok(None) => "not stored: an input changed during the compile".to_string(),
     Err(e) => format!("not stored: {e}"),
   };
   stats::record(&ctx.state_dir, Event::Miss, &crate_name, millis, &detail);
-  super::client::notify(&ctx, &key, false);
   0
+}
+
+/// Keys a finished compile by the dep-info it wrote and stores it with its manifest. `None`
+/// when an input was modified after the compile started, since the stored outputs might then
+/// not match the contents the key hashes.
+#[allow(clippy::too_many_arguments)]
+fn store_compile(
+  ctx: &Context,
+  inv: &Invocation,
+  base: &blake3::Hasher,
+  cwd: &Path,
+  manifest: &crate::measure::Digest,
+  out_dir: &Path,
+  names: &[String],
+  stdout: &[u8],
+  stderr: &[u8],
+  compile_started: std::time::SystemTime,
+  digests: &dyn Digests,
+) -> io::Result<Option<crate::measure::Digest>> {
+  let dep_info = key::parse_dep_info(&std::fs::read_to_string(out_dir.join(format!("{}.d", inv.stem())))?);
+  for file in &dep_info.files {
+    let modified = std::fs::metadata(cwd.join(file))?.modified()?;
+    if modified > compile_started {
+      return Ok(None);
+    }
+  }
+  let key = key::finish(base, cwd, out_dir, &dep_info, digests)?;
+  ctx.store.put(&key, out_dir, names, stdout, stderr)?;
+  let env: Vec<String> = dep_info.env.keys().cloned().collect();
+  ctx.store.put_manifest(manifest, out_dir, &dep_info.files, &env)?;
+  Ok(Some(key))
 }
 
 /// Restores an entry's outputs and replays its output. False when there is no entry or it
@@ -165,28 +187,6 @@ fn prepare(
   let base = key::base(&version, args, inv, &cwd, digests)?;
   let manifest = key::manifest_key(&base);
   Ok((base, cwd, manifest))
-}
-
-fn dep_info_key(
-  ctx: &Context,
-  rustc: &Path,
-  args: &[OsString],
-  inv: &Invocation,
-  base: &blake3::Hasher,
-  cwd: &Path,
-  digests: &dyn Digests,
-) -> io::Result<(crate::measure::Digest, key::DepInfo)> {
-  let scratch = ctx
-    .state_dir
-    .join("scratch")
-    .join(format!("{}-{}", std::process::id(), inv.stem()));
-  std::fs::create_dir_all(&scratch)?;
-  let dep_info = key::dep_info_pass(rustc, args, inv, &scratch);
-  let _ = std::fs::remove_dir_all(&scratch);
-  let dep_info = dep_info?;
-  let out_dir = inv.out_dir.clone().unwrap_or_default();
-  let key = key::finish(base, cwd, &out_dir, &dep_info, digests)?;
-  Ok((key, dep_info))
 }
 
 /// Pipes one child stream through to ours as it arrives and keeps a copy.
