@@ -395,11 +395,12 @@ fn expand(packed: &Path, plain: &Path) -> io::Result<PathBuf> {
   result
 }
 
-/// [`unpack`] for every file under `src`, with compressed files losing their suffix.
+/// [`unpack`] for every file under `src`, with compressed files losing their suffix. The
+/// listing is read whole first, since expanding adds files to `src` that a live listing returns.
 fn unpack_tree(src: &Path, dst: &Path) -> io::Result<()> {
   fs::create_dir(dst)?;
-  for entry in fs::read_dir(src)? {
-    let entry = entry?;
+  let entries = fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+  for entry in entries {
     let name = entry.file_name().to_string_lossy().into_owned();
     if entry.file_type()?.is_dir() {
       unpack_tree(&entry.path(), &dst.join(&name))?;
@@ -414,7 +415,8 @@ fn unpack_tree(src: &Path, dst: &Path) -> io::Result<()> {
 /// costs nothing extra and stays a clone. Captured output, dep-info and markers stay plain.
 fn compact_tree(dir: &Path, report: &mut GcReport) {
   let Ok(entries) = fs::read_dir(dir) else { return };
-  for entry in entries.flatten() {
+  let entries: Vec<_> = entries.flatten().collect();
+  for entry in entries {
     let path = entry.path();
     if entry.file_type().is_ok_and(|t| t.is_dir()) {
       compact_tree(&path, report);
@@ -637,5 +639,22 @@ mod tests {
     assert_eq!(report.removed_entries, 1);
     assert!(!store.entry_dir(&[0; 32]).exists(), "the oldest entry goes first");
     assert!(store.entry_dir(&[2; 32]).exists());
+  }
+
+  #[test]
+  fn a_compressed_session_restores_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    fs::create_dir(&session).unwrap();
+    for i in 0..300 {
+      let file = session.join(format!("{i:03}.o"));
+      fs::write(&file, vec![i as u8; 8192]).unwrap();
+      compress(&file).unwrap();
+    }
+
+    let restored = dir.path().join("restored");
+    unpack_tree(&session, &restored).unwrap();
+    assert_eq!(fs::read_dir(&restored).unwrap().count(), 300);
+    assert_eq!(fs::read(restored.join("123.o")).unwrap(), vec![123u8; 8192]);
   }
 }
