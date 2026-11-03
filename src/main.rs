@@ -88,6 +88,11 @@ enum CacheCommand {
     #[arg(long)]
     reset: bool,
   },
+  /// Which key inputs changed between a crate's newest miss and the closest earlier one.
+  Explain {
+    /// The crate or package name.
+    name: String,
+  },
   /// Remove least recently used entries until the store fits its budget.
   Gc {
     /// Budget in GiB. Overrides the config.
@@ -274,6 +279,34 @@ async fn run(cli: Cli) -> Result<(), String> {
           }
           if reset {
             damasmus::cache::stats::clear(&config.state_dir()).map_err(|e| e.to_string())?;
+          }
+        }
+        CacheCommand::Explain { name } => {
+          let explained = damasmus::cache::explain::explain(&config.state_dir(), &name).map_err(|e| e.to_string())?;
+          if explained.is_empty() {
+            return Err(format!("no miss of {name} recorded"));
+          }
+          for e in explained {
+            println!("{}: newest miss {}", e.crate_label, e.newest);
+            match e.against {
+              None => println!("  it has missed once, so there is nothing to compare"),
+              Some((key, earlier)) => {
+                if earlier == 1 {
+                  println!("  against {key}, the only earlier miss");
+                } else {
+                  println!("  against {key}, the closest of {earlier} earlier misses");
+                }
+                if e.removed.is_empty() && e.added.is_empty() {
+                  println!("  same inputs: the earlier entry was evicted or never stored");
+                }
+                for line in &e.removed {
+                  println!("- {line}");
+                }
+                for line in &e.added {
+                  println!("+ {line}");
+                }
+              }
+            }
           }
         }
         CacheCommand::Gc { budget_gib } => {

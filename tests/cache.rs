@@ -503,3 +503,46 @@ fn a_checkout_at_another_path_gets_its_crates_from_the_cache() {
   let run = Command::new(second.join("target/debug/p1")).output().unwrap();
   assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "changed here", "Cargo tracks this checkout's file");
 }
+
+fn explain(f: &Fixture, crate_name: &str) -> Output {
+  Command::new(DAMASMUS)
+    .args(["cache", "explain", crate_name])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap()
+}
+
+#[test]
+fn explain_names_the_input_that_changed_between_two_misses() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  write(&f.root.join("shared/src/greeting.txt"), "changed");
+  ok(cargo(&f, "p2", &["build"]));
+
+  let out = explain(&f, "shared");
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  let text = String::from_utf8_lossy(&out.stdout).into_owned();
+  let changed: Vec<&str> = text.lines().filter(|l| l.starts_with("- ") || l.starts_with("+ ")).collect();
+  assert_eq!(changed.len(), 2, "one input changed, shown as old and new:\n{text}");
+  assert!(changed.iter().all(|l| l.contains("greeting.txt")), "{text}");
+  assert!(changed[0].starts_with("- ") && changed[1].starts_with("+ "), "{text}");
+}
+
+#[test]
+fn explain_with_a_single_compile_has_nothing_to_compare() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  let out = explain(&f, "shared");
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  assert!(String::from_utf8_lossy(&out.stdout).contains("nothing to compare"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn explain_of_a_crate_never_compiled_is_an_error() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  let out = explain(&f, "nope");
+  assert!(!out.status.success());
+  assert!(String::from_utf8_lossy(&out.stderr).contains("no miss of nope"), "{}", String::from_utf8_lossy(&out.stderr));
+}

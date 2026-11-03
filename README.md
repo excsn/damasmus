@@ -57,6 +57,7 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 | Go back to the wrapper you had before | `damasmus uninstall` |
 | Use the cache in CI or a container without a server | `DAMASMUS_MODE=local` |
 | See hits and misses | `damasmus cache stats` |
+| See why a crate missed | `damasmus cache explain <crate>` |
 | Keep the store under a size | `damasmus cache gc` or the server's own GC |
 | Check or stop the cache server | `damasmus server --status`, `damasmus server --stop` |
 

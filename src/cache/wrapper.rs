@@ -103,7 +103,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .manifest(&manifest, &roots)
     .map(|(files, env)| key::from_manifest(files, env))
   {
-    if let Ok(key) = key::finish(&base, &cwd, &roots, &dep_info, digests.as_ref()) {
+    if let Ok((key, _)) = key::finish(&base, &cwd, &roots, &dep_info, digests.as_ref()) {
       if serve(&ctx, &key, &roots, &names, inv.incremental.as_deref()) {
         stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
         super::client::notify(&ctx, &key, true);
@@ -165,7 +165,7 @@ struct Compiled<'a> {
 fn store_compile(
   ctx: &Context,
   inv: &Invocation,
-  base: &blake3::Hasher,
+  base: &key::Base,
   cwd: &Path,
   manifest: &crate::measure::Digest,
   roots: &Roots,
@@ -180,7 +180,9 @@ fn store_compile(
       return Ok(None);
     }
   }
-  let key = key::finish(base, cwd, roots, &dep_info, digests)?;
+  let (key, inputs) = key::finish(base, cwd, roots, &dep_info, digests)?;
+  let package = std::env::var("CARGO_PKG_NAME").ok();
+  let _ = super::explain::record(&ctx.state_dir, package.as_deref(), inv.crate_name.as_deref().unwrap_or("-"), &key, &inputs);
   ctx.store.put(&key, roots, names, compiled.stdout, compiled.stderr, compiled.session)?;
   let env: Vec<String> = dep_info.env.keys().cloned().collect();
   ctx.store.put_manifest(manifest, roots, &dep_info.files, &env)?;
@@ -217,7 +219,7 @@ fn prepare(
   cwd: &Path,
   roots: &Roots,
   digests: &dyn Digests,
-) -> io::Result<(blake3::Hasher, crate::measure::Digest)> {
+) -> io::Result<(key::Base, crate::measure::Digest)> {
   let version = key::rustc_version(rustc, &ctx.state_dir)?;
   let base = key::base(&version, args, inv, cwd, roots, digests)?;
   let manifest = key::manifest_key(&base);

@@ -173,6 +173,21 @@ fn linker_identity(raw: &[OsString]) -> Vec<u8> {
   .into_bytes()
 }
 
+/// A key's hash under construction, with one readable line per input for explaining misses.
+#[derive(Clone)]
+pub struct Base {
+  hasher: blake3::Hasher,
+  pub inputs: Vec<String>,
+}
+
+fn short(digest: &[u8]) -> String {
+  digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+  String::from_utf8_lossy(bytes).replace('\n', "\\n")
+}
+
 /// Feeds a length-prefixed field into the key, so adjacent fields cannot run together.
 fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
   hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -190,14 +205,22 @@ pub fn base(
   cwd: &Path,
   roots: &Roots,
   digests: &dyn Digests,
-) -> io::Result<blake3::Hasher> {
+) -> io::Result<Base> {
   let norm = |bytes: &[u8]| roots.to_token(bytes);
   let mut hasher = blake3::Hasher::new();
+  let mut inputs = Vec::new();
   field(&mut hasher, FORMAT);
   field(&mut hasher, version);
+  inputs.push(format!("rustc {}", text(version.split(|&b| b == b'\n').next().unwrap_or_default())));
   match &roots.workspace {
-    Some(_) => field(&mut hasher, b"remapped workspace"),
-    None => field(&mut hasher, cwd.as_os_str().as_bytes()),
+    Some(_) => {
+      field(&mut hasher, b"remapped workspace");
+      inputs.push("workspace remapped".to_string());
+    }
+    None => {
+      field(&mut hasher, cwd.as_os_str().as_bytes());
+      inputs.push(format!("cwd {}", cwd.display()));
+    }
   }
 
   let args = split(raw);
@@ -220,15 +243,23 @@ pub fn base(
             field(&mut hasher, name.as_bytes());
             let digest = extern_digests.next().ok_or_else(|| io::Error::other("extern digest missing"))??;
             field(&mut hasher, &digest);
+            inputs.push(format!("extern {name} {}", short(&digest)));
           }
-          None => field(&mut hasher, value),
+          None => {
+            field(&mut hasher, value);
+            inputs.push(format!("extern {}", text(value)));
+          }
         }
       }
       Some(flag) => {
         field(&mut hasher, flag.as_bytes());
         field(&mut hasher, &norm(value));
+        inputs.push(format!("arg {flag} {}", text(&norm(value))));
       }
-      None => field(&mut hasher, &norm(value)),
+      None => {
+        field(&mut hasher, &norm(value));
+        inputs.push(format!("arg {}", text(&norm(value))));
+      }
     }
   }
 
@@ -236,14 +267,19 @@ pub fn base(
   for name in RUSTC_ENV {
     field(&mut hasher, name.as_bytes());
     match std::env::var_os(name) {
-      Some(value) => field(&mut hasher, value.as_bytes()),
+      Some(value) => {
+        field(&mut hasher, value.as_bytes());
+        inputs.push(format!("rustc-env {name}={}", text(value.as_bytes())));
+      }
       None => field(&mut hasher, b"\0unset"),
     }
   }
 
   if inv.links() {
+    let identity = linker_identity(raw);
     field(&mut hasher, b"linker");
-    field(&mut hasher, &linker_identity(raw));
+    field(&mut hasher, &identity);
+    inputs.push(format!("linker {}", text(&identity).replace('\0', " ")));
   }
 
   field(&mut hasher, b"static");
@@ -255,16 +291,20 @@ pub fn base(
       .map(|dir| cwd.join(dir).join(format!("lib{lib}.a")))
       .find(|path| path.is_file());
     match found {
-      Some(path) => field(&mut hasher, &digests.digest(&path)?),
+      Some(path) => {
+        let digest = digests.digest(&path)?;
+        field(&mut hasher, &digest);
+        inputs.push(format!("static {lib} {}", short(&digest)));
+      }
       None => return Err(io::Error::other(format!("static library {lib} not found"))),
     }
   }
-  Ok(hasher)
+  Ok(Base { hasher, inputs })
 }
 
 /// Names the manifest of the files the last compile with this [`base`] read.
-pub fn manifest_key(base: &blake3::Hasher) -> Digest {
-  let mut hasher = base.clone();
+pub fn manifest_key(base: &Base) -> Digest {
+  let mut hasher = base.hasher.clone();
   field(&mut hasher, b"manifest");
   *hasher.finalize().as_bytes()
 }
@@ -274,25 +314,31 @@ pub fn manifest_key(base: &blake3::Hasher) -> Digest {
 /// build script's `OUT_DIR` keys the same in every target dir while its contents still count.
 /// File paths under a remapped workspace are taken relative to it too; variable values are not.
 pub fn finish(
-  base: &blake3::Hasher,
+  base: &Base,
   cwd: &Path,
   roots: &Roots,
   dep_info: &DepInfo,
   digests: &dyn Digests,
-) -> io::Result<Digest> {
-  let mut hasher = base.clone();
+) -> io::Result<(Digest, Vec<String>)> {
+  let mut hasher = base.hasher.clone();
+  let mut inputs = base.inputs.clone();
   field(&mut hasher, b"files");
   let paths: Vec<PathBuf> = dep_info.files.iter().map(|f| cwd.join(f)).collect();
   for (file, digest) in dep_info.files.iter().zip(digests.digest_many(&paths)) {
-    field(&mut hasher, &roots.to_token(file.as_os_str().as_bytes()));
-    field(&mut hasher, &digest?);
+    let digest = digest?;
+    let path = roots.to_token(file.as_os_str().as_bytes());
+    field(&mut hasher, &path);
+    field(&mut hasher, &digest);
+    inputs.push(format!("file {} {}", text(&path), short(&digest)));
   }
   field(&mut hasher, b"env");
   for (name, value) in &dep_info.env {
+    let value = roots.to_token_build(value.as_deref().unwrap_or("\0unset").as_bytes());
     field(&mut hasher, name.as_bytes());
-    field(&mut hasher, &roots.to_token_build(value.as_deref().unwrap_or("\0unset").as_bytes()));
+    field(&mut hasher, &value);
+    inputs.push(format!("env {name}={}", text(&value).replace('\0', "")));
   }
-  Ok(*hasher.finalize().as_bytes())
+  Ok((*hasher.finalize().as_bytes(), inputs))
 }
 
 /// The dep-info a manifest describes, with each variable's value read from this process's
@@ -341,7 +387,7 @@ mod tests {
     let inv = Invocation::parse(&raw);
     let roots = Roots { out_dir: inv.out_dir.clone().unwrap_or_default(), workspace: None };
     let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &roots, &Fixed).unwrap();
-    finish(&base, Path::new(cwd), &roots, &DepInfo::default(), &Fixed).unwrap()
+    finish(&base, Path::new(cwd), &roots, &DepInfo::default(), &Fixed).unwrap().0
   }
 
   #[test]

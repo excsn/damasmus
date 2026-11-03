@@ -19,6 +19,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [What Gets Cached](#what-gets-cached)
   * [Sharing Across Checkouts](#sharing-across-checkouts)
   * [Reading Cache Stats](#reading-cache-stats)
+  * [Explaining a Miss](#explaining-a-miss)
   * [Keeping the Store Small](#keeping-the-store-small)
 * [Running the Server](#running-the-server)
 * [Using the Cache in CI and Containers](#using-the-cache-in-ci-and-containers)
@@ -202,6 +203,22 @@ damasmus cache stats --reset
 ```
 
 Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir.
+
+### Explaining a Miss
+
+```sh
+damasmus cache explain shared
+```
+
+```text
+shared.shared: newest miss 0ace9793
+  against 3dad4569, the only earlier miss
+- arg -C debuginfo=2
+- arg -C incremental=@@DAMASMUS_BUILD_ROOT@@/incremental
++ arg -C opt-level=3
+```
+
+Every miss records its key's inputs, one line each, in `explain/<package>.<crate>/` in the state dir, keeping the last 5 per crate. `explain` takes a crate or package name and compares the newest miss with the earlier one that differs least. Lines starting `-` are inputs only the earlier miss had and `+` only the newest. File and `--extern` lines carry a digest prefix, so a changed file shows its old and new digest. When nothing differs, the earlier entry was evicted or never stored.
 
 ### Keeping the Store Small
 
