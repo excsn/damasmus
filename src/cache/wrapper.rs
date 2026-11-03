@@ -1,7 +1,7 @@
 use super::args::Invocation;
 use super::key::{self, Digests};
 use super::stats::{self, Event};
-use super::store::Store;
+use super::store::{Roots, Store};
 use crate::config::Config;
 
 use std::ffi::OsString;
@@ -76,9 +76,21 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let digests: Box<dyn Digests> = super::client::digests(&ctx);
   let out_dir = inv.out_dir.clone().expect("cacheable invocations have an out-dir");
   let names = inv.output_names();
+  let cwd = match std::env::current_dir() {
+    Ok(cwd) => cwd,
+    Err(e) => {
+      stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("cwd: {e}"));
+      return exec(rustc, rustc_args);
+    }
+  };
+  let roots = Roots {
+    out_dir: out_dir.clone(),
+    workspace: remapped_workspace(&cwd),
+  };
+  let compile_args = compile_args(rustc_args, &inv, &roots);
 
-  let prepared = prepare(&ctx, Path::new(rustc), rustc_args, &inv, digests.as_ref());
-  let (base, cwd, manifest) = match prepared {
+  let prepared = prepare(&ctx, Path::new(rustc), rustc_args, &inv, &cwd, &roots, digests.as_ref());
+  let (base, manifest) = match prepared {
     Ok(prepared) => prepared,
     Err(e) => {
       stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("key: {e}"));
@@ -88,11 +100,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
 
   if let Some(dep_info) = ctx
     .store
-    .manifest(&manifest, &out_dir)
+    .manifest(&manifest, &roots)
     .map(|(files, env)| key::from_manifest(files, env))
   {
-    if let Ok(key) = key::finish(&base, &cwd, &out_dir, &dep_info, digests.as_ref()) {
-      if serve(&ctx, &key, &out_dir, &names, inv.incremental.as_deref()) {
+    if let Ok(key) = key::finish(&base, &cwd, &roots, &dep_info, digests.as_ref()) {
+      if serve(&ctx, &key, &roots, &names, inv.incremental.as_deref()) {
         stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
         super::client::notify(&ctx, &key, true);
         return 0;
@@ -105,7 +117,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .as_deref()
     .map(|root| super::incremental::Snapshot::take(root, &crate_name));
   let compile_started = std::time::SystemTime::now();
-  let (code, stdout, stderr) = match compile(rustc, rustc_args) {
+  let (code, stdout, stderr) = match compile(rustc, &compile_args) {
     Ok(result) => result,
     Err(e) => {
       let _ = writeln!(io::stderr(), "damasmus: could not run {}: {e}", rustc.to_string_lossy());
@@ -125,7 +137,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     started: compile_started,
     session: session.as_ref(),
   };
-  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &out_dir, &names, &compiled, digests.as_ref()) {
+  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &roots, &names, &compiled, digests.as_ref()) {
     Ok(Some(key)) => {
       super::client::notify(&ctx, &key, false);
       String::new()
@@ -156,33 +168,33 @@ fn store_compile(
   base: &blake3::Hasher,
   cwd: &Path,
   manifest: &crate::measure::Digest,
-  out_dir: &Path,
+  roots: &Roots,
   names: &[String],
   compiled: &Compiled,
   digests: &dyn Digests,
 ) -> io::Result<Option<crate::measure::Digest>> {
-  let dep_info = key::parse_dep_info(&std::fs::read_to_string(out_dir.join(format!("{}.d", inv.stem())))?);
+  let dep_info = key::parse_dep_info(&std::fs::read_to_string(roots.out_dir.join(format!("{}.d", inv.stem())))?);
   for file in &dep_info.files {
     let modified = std::fs::metadata(cwd.join(file))?.modified()?;
     if modified > compiled.started {
       return Ok(None);
     }
   }
-  let key = key::finish(base, cwd, out_dir, &dep_info, digests)?;
-  ctx.store.put(&key, out_dir, names, compiled.stdout, compiled.stderr, compiled.session)?;
+  let key = key::finish(base, cwd, roots, &dep_info, digests)?;
+  ctx.store.put(&key, roots, names, compiled.stdout, compiled.stderr, compiled.session)?;
   let env: Vec<String> = dep_info.env.keys().cloned().collect();
-  ctx.store.put_manifest(manifest, out_dir, &dep_info.files, &env)?;
+  ctx.store.put_manifest(manifest, roots, &dep_info.files, &env)?;
   Ok(Some(key))
 }
 
 /// Restores an entry's outputs and its incremental session, then replays its output. False
 /// when there is no entry or its outputs could not be restored, in which case the caller
 /// compiles. A session that cannot be restored only costs the next edit its reuse.
-fn serve(ctx: &Context, key: &crate::measure::Digest, out_dir: &Path, names: &[String], incremental: Option<&Path>) -> bool {
+fn serve(ctx: &Context, key: &crate::measure::Digest, roots: &Roots, names: &[String], incremental: Option<&Path>) -> bool {
   let Some(entry) = ctx.store.get(key, names) else { return false };
   let replayed = entry
-    .restore(out_dir, names)
-    .and_then(|()| Ok((entry.stdout(out_dir)?, entry.stderr(out_dir)?)));
+    .restore(roots, names)
+    .and_then(|()| Ok((entry.stdout(roots)?, entry.stderr(roots)?)));
   match replayed {
     Ok((stdout, stderr)) => {
       if let Some(root) = incremental {
@@ -196,19 +208,58 @@ fn serve(ctx: &Context, key: &crate::measure::Digest, out_dir: &Path, names: &[S
   }
 }
 
-/// The key's source-independent base, the working directory and the manifest key.
+/// The key's source-independent base and the manifest key.
 fn prepare(
   ctx: &Context,
   rustc: &Path,
   args: &[OsString],
   inv: &Invocation,
+  cwd: &Path,
+  roots: &Roots,
   digests: &dyn Digests,
-) -> io::Result<(blake3::Hasher, PathBuf, crate::measure::Digest)> {
+) -> io::Result<(blake3::Hasher, crate::measure::Digest)> {
   let version = key::rustc_version(rustc, &ctx.state_dir)?;
-  let cwd = std::env::current_dir()?;
-  let base = key::base(&version, args, inv, &cwd, digests)?;
+  let base = key::base(&version, args, inv, cwd, roots, digests)?;
   let manifest = key::manifest_key(&base);
-  Ok((base, cwd, manifest))
+  Ok((base, manifest))
+}
+
+/// The working directory when rustc should remap it: any directory outside Cargo home, whose
+/// registry and git checkouts sit at the same path in every project.
+fn remapped_workspace(cwd: &Path) -> Option<PathBuf> {
+  let cargo_home = crate::install::cargo_home();
+  let cargo_home = cargo_home.canonicalize().unwrap_or(cargo_home);
+  (!cwd.starts_with(&cargo_home)).then(|| cwd.to_path_buf())
+}
+
+/// The arguments rustc runs with on a miss. A remapped workspace becomes `.` and the build
+/// root `target/<profile>` in every path rustc writes, so outputs match across checkouts and
+/// target dirs. The more specific build root goes last, since rustc applies the last match.
+/// On macOS a proc-macro dylib gets an install name that does not depend on its path.
+fn compile_args(args: &[OsString], inv: &Invocation, roots: &Roots) -> Vec<OsString> {
+  let mut out = args.to_vec();
+  if let Some(workspace) = &roots.workspace {
+    let mut remap = OsString::from("--remap-path-prefix=");
+    remap.push(workspace);
+    remap.push("=.");
+    out.push(remap);
+  }
+  if let Some(root) = super::store::build_root(&roots.out_dir) {
+    let mut remap = OsString::from("--remap-path-prefix=");
+    remap.push(root);
+    remap.push("=target/");
+    remap.push(root.file_name().unwrap_or_default());
+    out.push(remap);
+  }
+  if cfg!(target_os = "macos") && inv.crate_types.iter().any(|t| t == "proc-macro") {
+    out.push(OsString::from("-C"));
+    out.push(OsString::from(format!(
+      "link-arg=-Wl,-install_name,@rpath/lib{}.{}",
+      inv.stem(),
+      std::env::consts::DLL_EXTENSION
+    )));
+  }
+  out
 }
 
 /// Pipes one child stream through to ours as it arrives and keeps a copy.

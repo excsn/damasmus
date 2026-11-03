@@ -1,5 +1,5 @@
 use super::args::{Invocation, split};
-use super::store::to_token;
+use super::store::Roots;
 use crate::measure::Digest;
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Bumped whenever the key's inputs or the stored layout change, so old entries stop matching.
-const FORMAT: &[u8] = b"damasmus-cache-3";
+const FORMAT: &[u8] = b"damasmus-cache-4";
 
 /// Environment variables rustc reads itself, outside what dep-info records.
 const RUSTC_ENV: &[&str] = &[
@@ -180,7 +180,7 @@ fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 /// The key's inputs that do not depend on which source files the compile reads: rustc's
-/// version, the working directory, every argument with the output directory and the
+/// version, the working directory unless rustc remaps it, every argument with the output directory and the
 /// dependency search path removed, every `--extern` by the content of the file it names,
 /// the environment rustc reads itself and the static libraries it bundles into the rlib.
 pub fn base(
@@ -188,14 +188,17 @@ pub fn base(
   raw: &[OsString],
   inv: &Invocation,
   cwd: &Path,
+  roots: &Roots,
   digests: &dyn Digests,
 ) -> io::Result<blake3::Hasher> {
-  let out_dir = inv.out_dir.clone().unwrap_or_default();
-  let norm = |bytes: &[u8]| to_token(bytes, &out_dir);
+  let norm = |bytes: &[u8]| roots.to_token(bytes);
   let mut hasher = blake3::Hasher::new();
   field(&mut hasher, FORMAT);
   field(&mut hasher, version);
-  field(&mut hasher, cwd.as_os_str().as_bytes());
+  match &roots.workspace {
+    Some(_) => field(&mut hasher, b"remapped workspace"),
+    None => field(&mut hasher, cwd.as_os_str().as_bytes()),
+  }
 
   let args = split(raw);
   let extern_paths: Vec<PathBuf> = args
@@ -269,10 +272,11 @@ pub fn manifest_key(base: &blake3::Hasher) -> Digest {
 /// The full key: [`base`] plus every source file by path and content and the environment
 /// the compile read. Paths and values under the build root are taken relative to it, so a
 /// build script's `OUT_DIR` keys the same in every target dir while its contents still count.
+/// File paths under a remapped workspace are taken relative to it too; variable values are not.
 pub fn finish(
   base: &blake3::Hasher,
   cwd: &Path,
-  out_dir: &Path,
+  roots: &Roots,
   dep_info: &DepInfo,
   digests: &dyn Digests,
 ) -> io::Result<Digest> {
@@ -280,13 +284,13 @@ pub fn finish(
   field(&mut hasher, b"files");
   let paths: Vec<PathBuf> = dep_info.files.iter().map(|f| cwd.join(f)).collect();
   for (file, digest) in dep_info.files.iter().zip(digests.digest_many(&paths)) {
-    field(&mut hasher, &to_token(file.as_os_str().as_bytes(), out_dir));
+    field(&mut hasher, &roots.to_token(file.as_os_str().as_bytes()));
     field(&mut hasher, &digest?);
   }
   field(&mut hasher, b"env");
   for (name, value) in &dep_info.env {
     field(&mut hasher, name.as_bytes());
-    field(&mut hasher, &to_token(value.as_deref().unwrap_or("\0unset").as_bytes(), out_dir));
+    field(&mut hasher, &roots.to_token_build(value.as_deref().unwrap_or("\0unset").as_bytes()));
   }
   Ok(*hasher.finalize().as_bytes())
 }
@@ -335,9 +339,9 @@ mod tests {
   fn key(args: &str, cwd: &str) -> Digest {
     let raw: Vec<OsString> = args.split_whitespace().map(OsString::from).collect();
     let inv = Invocation::parse(&raw);
-    let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &Fixed).unwrap();
-    let out_dir = inv.out_dir.clone().unwrap_or_default();
-    finish(&base, Path::new(cwd), &out_dir, &DepInfo::default(), &Fixed).unwrap()
+    let roots = Roots { out_dir: inv.out_dir.clone().unwrap_or_default(), workspace: None };
+    let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &roots, &Fixed).unwrap();
+    finish(&base, Path::new(cwd), &roots, &DepInfo::default(), &Fixed).unwrap()
   }
 
   #[test]

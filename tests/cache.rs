@@ -412,3 +412,94 @@ fn an_incremental_hit_restores_the_crate_incremental_state() {
   let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
   assert!(!again.contains("Compiling"), "{again}");
 }
+
+fn output_named(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
+  fs::read_dir(dir)
+    .unwrap()
+    .flatten()
+    .map(|e| e.path())
+    .find(|p| {
+      let name = p.file_name().unwrap().to_string_lossy().into_owned();
+      name.starts_with(prefix) && name.ends_with(suffix)
+    })
+    .unwrap_or_else(|| panic!("no {prefix}*{suffix} in {}", dir.display()))
+}
+
+#[test]
+fn a_proc_macro_dylib_is_identical_in_every_target_dir() {
+  let f = proc_macro_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  fs::remove_dir_all(&f.store).unwrap();
+  ok(cargo(&f, "p2", &["build"]));
+  assert_eq!(stats(&f).0, 0, "p2 compiled mac itself");
+
+  let suffix = format!(".{}", std::env::consts::DLL_EXTENSION);
+  let first = output_named(&f.root.join("p1/target/debug/deps"), "libmac-", &suffix);
+  let second = output_named(&f.root.join("p2/target/debug/deps"), "libmac-", &suffix);
+  assert!(fs::read(&first).unwrap() == fs::read(&second).unwrap(), "{} and {} differ", first.display(), second.display());
+}
+
+fn cargo_in(f: &Fixture, dir: &Path, args: &[&str]) -> Output {
+  Command::new("cargo")
+    .args(args)
+    .arg("--offline")
+    .current_dir(dir)
+    .env("RUSTC_WRAPPER", DAMASMUS)
+    .env("DAMASMUS_MODE", "local")
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .env("CARGO_TARGET_DIR", dir.join("target"))
+    .env("CARGO_INCREMENTAL", "0")
+    .env_remove("RUSTFLAGS")
+    .output()
+    .unwrap()
+}
+
+/// A workspace with `shared` and `p1` as members, the shape of a git checkout.
+fn workspace_at(dir: &Path) {
+  write(&dir.join("Cargo.toml"), "[workspace]\nmembers = [\"shared\", \"p1\"]\nresolver = \"2\"\n");
+  write(
+    &dir.join("shared/Cargo.toml"),
+    "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+  );
+  write(
+    &dir.join("shared/src/lib.rs"),
+    "pub fn greeting() -> &'static str { include_str!(\"greeting.txt\") }\n",
+  );
+  write(&dir.join("shared/src/greeting.txt"), "hello");
+  write(
+    &dir.join("p1/Cargo.toml"),
+    "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+  );
+  write(&dir.join("p1/src/main.rs"), "fn main() { println!(\"{}\", shared::greeting()); }\n");
+}
+
+#[test]
+fn a_checkout_at_another_path_gets_its_crates_from_the_cache() {
+  let f = fixture();
+  let first = f.root.join("first");
+  let second = f.root.join("second");
+  workspace_at(&first);
+  workspace_at(&second);
+
+  ok(cargo_in(&f, &first, &["build"]));
+  ok(cargo_in(&f, &second, &["build"]));
+  assert_eq!(stats(&f).0, 1, "shared hits in the second checkout");
+  let run = Command::new(second.join("target/debug/p1")).output().unwrap();
+  assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello");
+
+  let first_checkout = first.to_string_lossy().into_owned();
+  let deps = second.join("target/debug/deps");
+  let d = fs::read_to_string(output_named(&deps, "shared-", ".d")).unwrap();
+  assert!(!d.contains(&first_checkout), "the dep-info names the first checkout:\n{d}");
+  let rlib = fs::read(output_named(&deps, "libshared-", ".rlib")).unwrap();
+  assert!(
+    !rlib.windows(first_checkout.len()).any(|w| w == first_checkout.as_bytes()),
+    "the rlib names the first checkout"
+  );
+
+  write(&second.join("shared/src/greeting.txt"), "changed here");
+  ok(cargo_in(&f, &second, &["build"]));
+  let run = Command::new(second.join("target/debug/p1")).output().unwrap();
+  assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "changed here", "Cargo tracks this checkout's file");
+}

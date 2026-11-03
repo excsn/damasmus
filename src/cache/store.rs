@@ -15,6 +15,43 @@ pub const OUT_DIR_TOKEN: &[u8] = b"@@DAMASMUS_OUT_DIR@@";
 /// script's `OUT_DIR`.
 pub const BUILD_ROOT_TOKEN: &[u8] = b"@@DAMASMUS_BUILD_ROOT@@";
 
+/// Stands in for the working directory of a compile whose paths are remapped, so a checkout
+/// at another path serves the same entries.
+pub const WORKSPACE_TOKEN: &[u8] = b"@@DAMASMUS_WORKSPACE@@";
+
+/// The directories a compile's stored paths are relative to.
+#[derive(Debug, Clone, Default)]
+pub struct Roots {
+  pub out_dir: PathBuf,
+  /// The working directory, when rustc was asked to remap it.
+  pub workspace: Option<PathBuf>,
+}
+
+impl Roots {
+  /// Replaces the out-dir, the build root and the workspace with their tokens.
+  pub fn to_token(&self, bytes: &[u8]) -> Vec<u8> {
+    let bytes = self.to_token_build(bytes);
+    match &self.workspace {
+      Some(dir) => replace_path(&bytes, dir.as_os_str().as_bytes(), WORKSPACE_TOKEN),
+      None => bytes,
+    }
+  }
+
+  /// Replaces the out-dir and the build root only. Environment variable values keep the
+  /// workspace path, since code can embed them.
+  pub fn to_token_build(&self, bytes: &[u8]) -> Vec<u8> {
+    to_token(bytes, &self.out_dir)
+  }
+
+  pub fn from_token(&self, bytes: &[u8]) -> Vec<u8> {
+    let bytes = from_token(bytes, &self.out_dir);
+    match &self.workspace {
+      Some(dir) => replace(&bytes, WORKSPACE_TOKEN, dir.as_os_str().as_bytes()),
+      None => bytes,
+    }
+  }
+}
+
 /// The profile directory of a Cargo `deps/` out-dir: `target/debug` for `target/debug/deps`.
 pub fn build_root(out_dir: &Path) -> Option<&Path> {
   (out_dir.file_name()? == "deps").then(|| out_dir.parent()).flatten()
@@ -44,6 +81,28 @@ fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
   let mut i = 0;
   while i < haystack.len() {
     if haystack[i..].starts_with(from) {
+      out.extend_from_slice(to);
+      i += from.len();
+    } else {
+      out.push(haystack[i]);
+      i += 1;
+    }
+  }
+  out
+}
+
+/// Like [`replace`], but only where `from` ends at a path boundary, so `/w/a` is not found
+/// inside `/w/ab`.
+fn replace_path(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+  if from.is_empty() {
+    return haystack.to_vec();
+  }
+  let mut out = Vec::with_capacity(haystack.len());
+  let mut i = 0;
+  while i < haystack.len() {
+    let next = haystack.get(i + from.len()).copied();
+    let boundary = next.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'));
+    if haystack[i..].starts_with(from) && boundary {
       out.extend_from_slice(to);
       i += from.len();
     } else {
@@ -105,12 +164,13 @@ impl Store {
   pub fn put(
     &self,
     key: &Digest,
-    out_dir: &Path,
+    roots: &Roots,
     names: &[String],
     stdout: &[u8],
     stderr: &[u8],
     session: Option<&Session>,
   ) -> io::Result<()> {
+    let out_dir = &roots.out_dir;
     let tmp_root = self.root.join("tmp");
     fs::create_dir_all(&tmp_root)?;
     let temp = tmp_root.join(format!("{}.{}", hex(key), std::process::id()));
@@ -121,13 +181,13 @@ impl Store {
       for name in names {
         let src = out_dir.join(name);
         if name.ends_with(".d") {
-          fs::write(temp.join(name), to_token(&fs::read(&src)?, out_dir))?;
+          fs::write(temp.join(name), roots.to_token(&fs::read(&src)?))?;
         } else {
           clone::clone_or_copy(&src, &temp.join(name))?;
         }
       }
-      fs::write(temp.join("stdout"), to_token(stdout, out_dir))?;
-      fs::write(temp.join("stderr"), to_token(stderr, out_dir))?;
+      fs::write(temp.join("stdout"), roots.to_token(stdout))?;
+      fs::write(temp.join("stderr"), roots.to_token(stderr))?;
       if let Some(session) = session {
         let crate_dir = session.crate_dir.file_name().ok_or_else(|| io::Error::other("session has no crate dir"))?;
         let dest = temp.join("incremental").join(crate_dir);
@@ -158,8 +218,8 @@ impl Store {
 
   /// The files and environment variable names the last compile under this manifest key read,
   /// with paths under the build root moved to this build's.
-  pub fn manifest(&self, key: &Digest, out_dir: &Path) -> Option<(Vec<PathBuf>, Vec<String>)> {
-    let bytes = from_token(&fs::read(self.manifest_path(key)).ok()?, out_dir);
+  pub fn manifest(&self, key: &Digest, roots: &Roots) -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let bytes = roots.from_token(&fs::read(self.manifest_path(key)).ok()?);
     let mut files = Vec::new();
     let mut env = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
@@ -173,7 +233,7 @@ impl Store {
   }
 
   /// Records what a compile read, so the next lookup can skip the dep-info pass.
-  pub fn put_manifest(&self, key: &Digest, out_dir: &Path, files: &[PathBuf], env: &[String]) -> io::Result<()> {
+  pub fn put_manifest(&self, key: &Digest, roots: &Roots, files: &[PathBuf], env: &[String]) -> io::Result<()> {
     let mut out = Vec::new();
     for file in files {
       let bytes = file.as_os_str().as_bytes();
@@ -192,7 +252,7 @@ impl Store {
     let path = self.manifest_path(key);
     fs::create_dir_all(path.parent().expect("manifests have a parent"))?;
     let temp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&temp, to_token(&out, out_dir))?;
+    fs::write(&temp, roots.to_token(&out))?;
     fs::rename(&temp, &path)
   }
 
@@ -272,7 +332,8 @@ impl Entry {
 
   /// Writes the entry's outputs into `out_dir` with this build's out-dir restored, each one
   /// renamed into place, with a modification time of now.
-  pub fn restore(&self, out_dir: &Path, names: &[String]) -> io::Result<()> {
+  pub fn restore(&self, roots: &Roots, names: &[String]) -> io::Result<()> {
+    let out_dir = &roots.out_dir;
     let now = SystemTime::now();
     for name in names {
       let src = self.dir.join(name);
@@ -283,7 +344,7 @@ impl Entry {
       let _ = fs::remove_file(&temp);
       let result = (|| {
         if name.ends_with(".d") {
-          fs::write(&temp, from_token(&fs::read(&src)?, out_dir))?;
+          fs::write(&temp, roots.from_token(&fs::read(&src)?))?;
         } else {
           clone::clone_or_copy(&src, &temp)?;
           let file = fs::File::options().write(true).open(&temp)?;
@@ -299,12 +360,12 @@ impl Entry {
     Ok(())
   }
 
-  pub fn stdout(&self, out_dir: &Path) -> io::Result<Vec<u8>> {
-    Ok(from_token(&fs::read(self.dir.join("stdout"))?, out_dir))
+  pub fn stdout(&self, roots: &Roots) -> io::Result<Vec<u8>> {
+    Ok(roots.from_token(&fs::read(self.dir.join("stdout"))?))
   }
 
-  pub fn stderr(&self, out_dir: &Path) -> io::Result<Vec<u8>> {
-    Ok(from_token(&fs::read(self.dir.join("stderr"))?, out_dir))
+  pub fn stderr(&self, roots: &Roots) -> io::Result<Vec<u8>> {
+    Ok(roots.from_token(&fs::read(self.dir.join("stderr"))?))
   }
 }
 
@@ -323,6 +384,18 @@ mod tests {
   }
 
   #[test]
+  fn the_workspace_token_matches_whole_path_components_only() {
+    let roots = Roots { out_dir: PathBuf::from("/w/a/target/debug/deps"), workspace: Some(PathBuf::from("/w/a")) };
+    assert_eq!(
+      roots.to_token(b"/w/a/src/lib.rs /w/ab/x /w/a /w/a/target/debug/build/x/out/gen.rs"),
+      b"@@DAMASMUS_WORKSPACE@@/src/lib.rs /w/ab/x @@DAMASMUS_WORKSPACE@@ @@DAMASMUS_BUILD_ROOT@@/build/x/out/gen.rs"
+    );
+    let other = Roots { out_dir: PathBuf::from("/v/target/debug/deps"), workspace: Some(PathBuf::from("/v/b")) };
+    assert_eq!(other.from_token(b"@@DAMASMUS_WORKSPACE@@/src/lib.rs"), b"/v/b/src/lib.rs");
+    assert_eq!(roots.to_token_build(b"/w/a/src/lib.rs"), b"/w/a/src/lib.rs");
+  }
+
+  #[test]
   fn put_then_get_then_restore_into_another_out_dir() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("store"));
@@ -336,16 +409,18 @@ mod tests {
     let names = vec!["libx-1.rlib".to_string(), "x-1.d".to_string()];
     let key = [7u8; 32];
     assert!(store.get(&key, &names).is_none());
-    store.put(&key, &first, &names, b"", format!("warning in {}", first.display()).as_bytes(), None).unwrap();
+    let first_roots = Roots { out_dir: first.clone(), workspace: None };
+    let second_roots = Roots { out_dir: second.clone(), workspace: None };
+    store.put(&key, &first_roots, &names, b"", format!("warning in {}", first.display()).as_bytes(), None).unwrap();
 
     let entry = store.get(&key, &names).unwrap();
-    entry.restore(&second, &names).unwrap();
+    entry.restore(&second_roots, &names).unwrap();
     assert_eq!(fs::read(second.join("libx-1.rlib")).unwrap(), b"rlib bytes");
     assert_eq!(
       fs::read_to_string(second.join("x-1.d")).unwrap(),
       format!("{}/libx-1.rlib: src/lib.rs\n", second.display())
     );
-    assert_eq!(entry.stderr(&second).unwrap(), format!("warning in {}", second.display()).as_bytes());
+    assert_eq!(entry.stderr(&second_roots).unwrap(), format!("warning in {}", second.display()).as_bytes());
   }
 
   #[test]
@@ -370,7 +445,7 @@ mod tests {
     fs::write(out.join("a.rlib"), vec![0u8; 1000]).unwrap();
     let names = vec!["a.rlib".to_string()];
     for k in 0..3u8 {
-      store.put(&[k; 32], &out, &names, b"", b"", None).unwrap();
+      store.put(&[k; 32], &Roots { out_dir: out.clone(), workspace: None }, &names, b"", b"", None).unwrap();
       let used = SystemTime::now() - std::time::Duration::from_secs(1000 - k as u64 * 100);
       let file = fs::File::options().write(true).open(store.entry_dir(&[k; 32]).join("last-used")).unwrap();
       file.set_times(FileTimes::new().set_modified(used)).unwrap();
