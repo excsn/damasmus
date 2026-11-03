@@ -1,0 +1,157 @@
+use crate::measure::{Category, FileEntry, ScanError};
+
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+/// The first line of the `CACHEDIR.TAG` Cargo writes into every target dir, from the Cache
+/// Directory Tagging Specification.
+const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// A Cargo target dir holds Cargo's `CACHEDIR.TAG` and the `.rustc_info.json` it caches
+/// rustc's version in. Other tools write `CACHEDIR.TAG` too, so the tag alone is not enough.
+pub fn is_cargo_target(dir: &Path) -> bool {
+  if !dir.join(".rustc_info.json").is_file() {
+    return false;
+  }
+  let mut head = [0u8; CACHEDIR_SIGNATURE.len()];
+  match fs::File::open(dir.join("CACHEDIR.TAG")) {
+    Ok(mut file) => file.read_exact(&mut head).is_ok() && head == CACHEDIR_SIGNATURE,
+    Err(_) => false,
+  }
+}
+
+/// Every Cargo target dir under `root`. Does not follow symlinks, skips `.git` and does not
+/// look for target dirs inside one it found.
+pub fn find_target_dirs(root: &Path) -> (Vec<PathBuf>, Vec<ScanError>) {
+  let mut found = Vec::new();
+  let mut errors = Vec::new();
+  let mut stack = vec![root.to_path_buf()];
+
+  while let Some(dir) = stack.pop() {
+    if is_cargo_target(&dir) {
+      found.push(dir);
+      continue;
+    }
+    let entries = match fs::read_dir(&dir) {
+      Ok(entries) => entries,
+      Err(e) => {
+        errors.push(ScanError::new(&dir, e));
+        continue;
+      }
+    };
+    for entry in entries.flatten() {
+      let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+      if is_dir && entry.file_name() != ".git" {
+        stack.push(entry.path());
+      }
+    }
+  }
+  (found, errors)
+}
+
+/// Every regular file under a target dir, with the category its path puts it in.
+pub fn list_files(target: &Path) -> (Vec<FileEntry>, Vec<ScanError>) {
+  let mut files = Vec::new();
+  let mut errors = Vec::new();
+  let mut stack = vec![target.to_path_buf()];
+
+  while let Some(dir) = stack.pop() {
+    let entries = match fs::read_dir(&dir) {
+      Ok(entries) => entries,
+      Err(e) => {
+        errors.push(ScanError::new(&dir, e));
+        continue;
+      }
+    };
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let Ok(file_type) = entry.file_type() else { continue };
+      if file_type.is_dir() {
+        stack.push(path);
+      } else if file_type.is_file() {
+        match entry.metadata() {
+          Ok(meta) => files.push(FileEntry {
+            category: category(path.strip_prefix(target).unwrap_or(&path)),
+            path,
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+          }),
+          Err(e) => errors.push(ScanError::new(&path, e)),
+        }
+      }
+    }
+  }
+  (files, errors)
+}
+
+/// The category of a path relative to its target dir, from the first Cargo layout
+/// directory in it: `<profile>/deps`, `<triple>/<profile>/build` and so on.
+pub fn category(relative: &Path) -> Category {
+  for component in relative.components() {
+    if let Component::Normal(name) = component {
+      match name.to_str() {
+        Some("deps") => return Category::Deps,
+        Some("build") => return Category::Build,
+        Some("incremental") => return Category::Incremental,
+        Some(".fingerprint") => return Category::Fingerprint,
+        _ => {}
+      }
+    }
+  }
+  Category::Other
+}
+
+/// The crate a `deps/` or `build/` path belongs to: `libserde-0123456789abcdef.rlib` and
+/// `build/serde-0123456789abcdef/output` both give `serde`.
+pub fn crate_name(relative: &Path) -> Option<String> {
+  let mut components = relative.components().filter_map(|c| match c {
+    Component::Normal(name) => name.to_str(),
+    _ => None,
+  });
+  let name = loop {
+    match components.next()? {
+      "deps" => break components.next()?,
+      "build" => break components.next()?,
+      _ => {}
+    }
+  };
+  let stem = name.split('.').next()?;
+  let (crate_part, hash) = stem.rsplit_once('-')?;
+  if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return None;
+  }
+  Some(crate_part.strip_prefix("lib").unwrap_or(crate_part).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn category_comes_from_the_first_layout_directory() {
+    assert_eq!(category(Path::new("debug/deps/libfoo-0123456789abcdef.rlib")), Category::Deps);
+    assert_eq!(
+      category(Path::new("aarch64-apple-darwin/release/build/foo-0123456789abcdef/out/x")),
+      Category::Build
+    );
+    assert_eq!(category(Path::new("debug/incremental/foo-1/s-2/x.o")), Category::Incremental);
+    assert_eq!(category(Path::new("debug/.fingerprint/foo-1/lib-foo")), Category::Fingerprint);
+    assert_eq!(category(Path::new("debug/libfoo.rlib")), Category::Other);
+    assert_eq!(category(Path::new("CACHEDIR.TAG")), Category::Other);
+  }
+
+  #[test]
+  fn crate_name_strips_lib_hash_and_extension() {
+    assert_eq!(crate_name(Path::new("debug/deps/libserde-0123456789abcdef.rlib")).as_deref(), Some("serde"));
+    assert_eq!(crate_name(Path::new("debug/deps/serde_json-0123456789abcdef.d")).as_deref(), Some("serde_json"));
+    assert_eq!(
+      crate_name(Path::new("release/build/proc-macro2-0123456789abcdef/output")).as_deref(),
+      Some("proc-macro2")
+    );
+    assert_eq!(crate_name(Path::new("debug/deps/libfoo.rlib")), None);
+    assert_eq!(crate_name(Path::new("debug/libfoo-0123456789abcdef.rlib")), None);
+  }
+}

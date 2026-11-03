@@ -1,0 +1,15 @@
+[package]
+name = "damasmus"
+version = "0.1.0"
+edition = "2024"
+description = "Reclaims disk from Rust build output: finds Cargo target dirs, measures them and dedups identical artifacts."
+rust-version = "1.85"
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+fibre = { version = "0.6", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
