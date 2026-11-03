@@ -5,21 +5,24 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// The first line of the `CACHEDIR.TAG` Cargo writes into every target dir, from the Cache
-/// Directory Tagging Specification.
+/// The first line of a `CACHEDIR.TAG`, from the Cache Directory Tagging Specification.
 const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// Cargo's comment on the next line. Other tools (uv, for one) write the same signature.
+const CARGO_MARK: &[u8] = b"created by cargo";
 
-/// A Cargo target dir holds Cargo's `CACHEDIR.TAG` and the `.rustc_info.json` it caches
-/// rustc's version in. Other tools write `CACHEDIR.TAG` too, so the tag alone is not enough.
+/// A Cargo target dir holds a `CACHEDIR.TAG` whose comment says Cargo wrote it. Cargo 1.98
+/// no longer writes `.rustc_info.json` there, so the tag is the marker that holds.
 pub fn is_cargo_target(dir: &Path) -> bool {
-  if !dir.join(".rustc_info.json").is_file() {
-    return false;
-  }
-  let mut head = [0u8; CACHEDIR_SIGNATURE.len()];
+  let mut head = Vec::with_capacity(256);
   match fs::File::open(dir.join("CACHEDIR.TAG")) {
-    Ok(mut file) => file.read_exact(&mut head).is_ok() && head == CACHEDIR_SIGNATURE,
-    Err(_) => false,
+    Ok(file) => {
+      if file.take(256).read_to_end(&mut head).is_err() {
+        return false;
+      }
+    }
+    Err(_) => return false,
   }
+  head.starts_with(CACHEDIR_SIGNATURE) && head.windows(CARGO_MARK.len()).any(|w| w == CARGO_MARK)
 }
 
 /// Every Cargo target dir under `root`. Does not follow symlinks, skips `.git` and does not
@@ -78,6 +81,11 @@ pub fn list_files(target: &Path) -> (Vec<FileEntry>, Vec<ScanError>) {
             len: meta.len(),
             dev: meta.dev(),
             ino: meta.ino(),
+            nlink: meta.nlink(),
+            mode: meta.mode(),
+            mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+            atime_ns: meta.atime() * 1_000_000_000 + meta.atime_nsec(),
+            links: Vec::new(),
           }),
           Err(e) => errors.push(ScanError::new(&path, e)),
         }

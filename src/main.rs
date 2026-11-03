@@ -1,10 +1,16 @@
 use clap::{Parser, Subcommand};
+use damasmus::config::Config;
+use damasmus::report::human;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+  /// Worker threads. Overrides the config; defaults to the number of CPUs.
+  #[arg(long, global = true)]
+  threads: Option<usize>,
   #[command(subcommand)]
   command: Command,
 }
@@ -14,35 +20,136 @@ enum Command {
   /// Report where the bytes in every Cargo target dir under ROOTS go and how many are exact
   /// duplicates. Reads only.
   Measure {
-    #[arg(required = true)]
+    /// Directories to search. Defaults to `roots` from the config.
     roots: Vec<PathBuf>,
-    /// Worker threads for listing and hashing. Defaults to the number of CPUs.
-    #[arg(long)]
-    threads: Option<usize>,
   },
+  /// Replace exact duplicates in deps/ and build/ with copy-on-write clones of one copy.
+  Dedup {
+    roots: Vec<PathBuf>,
+    /// Report what would be replaced and change nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Leave files written within this many seconds alone. Overrides the config.
+    #[arg(long)]
+    min_age_secs: Option<u64>,
+  },
+  /// Remove incremental compilation state of crates not rebuilt recently.
+  Prune {
+    roots: Vec<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    /// Remove units whose newest file is older than this many days. Overrides the config.
+    #[arg(long)]
+    older_than_days: Option<u64>,
+  },
+}
+
+fn roots(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
+  let roots = if given.is_empty() { config.roots() } else { given };
+  if roots.is_empty() {
+    return Err(format!(
+      "no roots given and none in {}",
+      damasmus::config::config_path().display()
+    ));
+  }
+  Ok(roots)
+}
+
+fn print_errors(errors: &[damasmus::measure::ScanError]) {
+  for error in errors.iter().take(20) {
+    eprintln!("{}: {}", error.path.display(), error.error);
+  }
+  if errors.len() > 20 {
+    eprintln!("... and {} more", errors.len() - 20);
+  }
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+  let mut config = Config::load().map_err(|e| e.to_string())?;
+  if cli.threads.is_some() {
+    config.threads = cli.threads;
+  }
+  let threads = config.threads();
+  let started = Instant::now();
+
+  match cli.command {
+    Command::Measure { roots: given } => {
+      let roots = roots(given, &config)?;
+      let memo = damasmus::memo::Memo::load(&config.state_dir()).ok();
+      let m = damasmus::measure::measure_with_memo(&roots, threads, memo.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+      print!("{}", damasmus::report::markdown(&damasmus::report::Summary::new(&m)));
+      println!("\nMeasured in {:.1} s with {threads} threads.", started.elapsed().as_secs_f64());
+      print_errors(&m.errors);
+    }
+    Command::Dedup {
+      roots: given,
+      dry_run,
+      min_age_secs,
+    } => {
+      let options = damasmus::dedup::DedupOptions {
+        roots: roots(given, &config)?,
+        state_dir: config.state_dir(),
+        threads,
+        min_age: min_age_secs.map_or_else(|| config.min_age(), Duration::from_secs),
+        dry_run,
+      };
+      let r = damasmus::dedup::dedup(&options).await.map_err(|e| e.to_string())?;
+      let verb = if dry_run { "Would replace" } else { "Replaced" };
+      println!("Duplicate groups: {}", r.duplicate_groups);
+      println!("{verb} {} files with clones, {}", r.swapped_files, human(r.swapped_bytes));
+      println!("Already clones: {}", r.already_cloned);
+      println!(
+        "Skipped: {} written within {} s, {} with links outside the roots, {} changed during the run, {} on another volume",
+        r.skipped_recent,
+        options.min_age.as_secs(),
+        r.skipped_links,
+        r.skipped_changed,
+        r.skipped_other_volume
+      );
+      if r.recovered_temps > 0 {
+        println!("Removed {} temp files left by an interrupted run", r.recovered_temps);
+      }
+      println!("Errors: {}", r.errors.len());
+      println!("Took {:.1} s with {threads} threads.", started.elapsed().as_secs_f64());
+      print_errors(&r.errors);
+    }
+    Command::Prune {
+      roots: given,
+      dry_run,
+      older_than_days,
+    } => {
+      let older_than = older_than_days.map_or_else(|| config.prune_older_than(), |d| Duration::from_secs(d * 24 * 3600));
+      let options = damasmus::prune::PruneOptions {
+        roots: roots(given, &config)?,
+        threads,
+        older_than,
+        dry_run,
+      };
+      let r = damasmus::prune::prune(&options).await.map_err(|e| e.to_string())?;
+      let verb = if dry_run { "Would remove" } else { "Removed" };
+      println!(
+        "{verb} {} incremental units not rebuilt in {} days, {}",
+        r.removed_units,
+        older_than.as_secs() / 86_400,
+        human(r.removed_bytes)
+      );
+      println!("Kept {} units", r.kept_units);
+      println!("Errors: {}", r.errors.len());
+      print_errors(&r.errors);
+    }
+  }
+  Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-  match Cli::parse().command {
-    Command::Measure { roots, threads } => {
-      let threads = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-      let started = std::time::Instant::now();
-      match damasmus::measure::measure(&roots, threads).await {
-        Ok(m) => {
-          let summary = damasmus::report::Summary::new(&m);
-          print!("{}", damasmus::report::markdown(&summary));
-          println!("\nMeasured in {:.1} s with {threads} threads.", started.elapsed().as_secs_f64());
-          for error in m.errors.iter().take(20) {
-            eprintln!("{}: {}", error.path.display(), error.error);
-          }
-          ExitCode::SUCCESS
-        }
-        Err(e) => {
-          eprintln!("damasmus: {e}");
-          ExitCode::FAILURE
-        }
-      }
+  match run(Cli::parse()).await {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(e) => {
+      eprintln!("damasmus: {e}");
+      ExitCode::FAILURE
     }
   }
 }

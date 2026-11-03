@@ -7,8 +7,13 @@ rust-version = "1.85"
 
 [dependencies]
 blake3 = "1"
+c5store = { version = "0.5", default-features = false }
 clap = { version = "4", features = ["derive"] }
 fibre = { version = "0.6", default-features = false }
+fst_incremental = { version = "1", path = "../fst_incremental" }
+ironwal = "0.6"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]

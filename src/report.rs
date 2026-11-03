@@ -17,7 +17,8 @@ pub struct Summary {
   pub hashed_files: usize,
   /// Sets of two or more shareable files with identical bytes.
   pub duplicate_groups: usize,
-  /// Bytes freed if every duplicate group kept one copy.
+  /// Bytes freed if every duplicate group kept one copy. A file a dedup run already replaced
+  /// with a clone counts as freed.
   pub reclaimable_bytes: u64,
   /// Reclaimable bytes per crate, largest first.
   pub by_crate: Vec<(String, u64)>,
@@ -59,7 +60,8 @@ impl Summary {
         continue;
       }
       members.sort();
-      let saved = (members.len() as u64 - 1) * len;
+      let uncloned = members[1..].iter().filter(|at| !m.cloned.contains(at)).count() as u64;
+      let saved = uncloned * len;
       s.duplicate_groups += 1;
       s.reclaimable_bytes += saved;
 
@@ -67,7 +69,9 @@ impl Summary {
       let target = &m.targets[t];
       let relative = target.files[f].path.strip_prefix(&target.path).unwrap_or(&target.files[f].path);
       let name = walk::crate_name(relative).unwrap_or_else(|| "(unnamed)".to_string());
-      *by_crate.entry(name).or_default() += saved;
+      if saved > 0 {
+        *by_crate.entry(name).or_default() += saved;
+      }
     }
     s.by_crate = by_crate.into_iter().collect();
     s.by_crate.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

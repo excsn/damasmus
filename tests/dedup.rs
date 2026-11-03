@@ -1,0 +1,209 @@
+use damasmus::dedup::{DedupOptions, dedup};
+use damasmus::measure::measure_with_memo;
+use damasmus::memo::Memo;
+use damasmus::prune::{PruneOptions, prune};
+use damasmus::report::Summary;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+const SIZE: usize = 64 * 1024;
+
+fn write(path: &Path, bytes: &[u8]) {
+  fs::create_dir_all(path.parent().unwrap()).unwrap();
+  fs::write(path, bytes).unwrap();
+}
+
+fn age(path: &Path, seconds: u64) {
+  let when = SystemTime::now() - Duration::from_secs(seconds);
+  let file = fs::File::options().write(true).open(path).unwrap();
+  file.set_times(fs::FileTimes::new().set_accessed(when).set_modified(when)).unwrap();
+}
+
+fn cargo_target(dir: &Path) {
+  write(&dir.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&dir.join(".rustc_info.json"), b"{}");
+}
+
+fn bytes(seed: u8) -> Vec<u8> {
+  (0..SIZE).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+}
+
+struct Fixture {
+  _dir: tempfile::TempDir,
+  root: PathBuf,
+  state: PathBuf,
+  a: PathBuf,
+  b: PathBuf,
+  c: PathBuf,
+}
+
+/// Three target dirs holding the same serde rlib, all older than the minimum age.
+fn fixture() -> Fixture {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("roots");
+  let state = dir.path().join("state");
+  let a = root.join("a/target/debug/deps/libserde-0123456789abcdef.rlib");
+  let b = root.join("b/target/debug/deps/libserde-0123456789abcdef.rlib");
+  let c = root.join("c/target/release/deps/libserde-0123456789abcdef.rlib");
+  for (target, file) in [("a/target", &a), ("b/target", &b), ("c/target", &c)] {
+    cargo_target(&root.join(target));
+    write(file, &bytes(7));
+    age(file, 3600);
+  }
+  fs::set_permissions(&b, fs::Permissions::from_mode(0o640)).unwrap();
+  Fixture {
+    _dir: dir,
+    root,
+    state,
+    a,
+    b,
+    c,
+  }
+}
+
+fn options(f: &Fixture) -> DedupOptions {
+  DedupOptions {
+    roots: vec![f.root.clone()],
+    state_dir: f.state.clone(),
+    threads: 2,
+    min_age: Duration::from_secs(600),
+    dry_run: false,
+  }
+}
+
+#[tokio::test]
+async fn dedup_replaces_duplicates_with_clones_keeping_bytes_times_and_mode() {
+  let f = fixture();
+  let before_b = fs::metadata(&f.b).unwrap();
+  let before_c = fs::metadata(&f.c).unwrap();
+
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!(report.swapped_files, 2, "{report:?}");
+  assert_eq!(report.swapped_bytes, 2 * SIZE as u64);
+  assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+  for (path, before) in [(&f.b, &before_b), (&f.c, &before_c)] {
+    let after = fs::metadata(path).unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes(7));
+    assert_ne!(after.ino(), before.ino(), "{} was not replaced", path.display());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(after.mode() & 0o7777, before.mode() & 0o7777);
+  }
+  assert_eq!(fs::read(&f.a).unwrap(), bytes(7));
+}
+
+#[tokio::test]
+async fn dry_run_changes_nothing() {
+  let f = fixture();
+  let inodes: Vec<u64> = [&f.a, &f.b, &f.c].iter().map(|p| fs::metadata(p).unwrap().ino()).collect();
+
+  let report = dedup(&DedupOptions {
+    dry_run: true,
+    ..options(&f)
+  })
+  .await
+  .unwrap();
+  assert_eq!(report.swapped_files, 2);
+  let after: Vec<u64> = [&f.a, &f.b, &f.c].iter().map(|p| fs::metadata(p).unwrap().ino()).collect();
+  assert_eq!(after, inodes);
+}
+
+#[tokio::test]
+async fn second_run_swaps_nothing_and_measure_stops_counting_clones() {
+  let f = fixture();
+  dedup(&options(&f)).await.unwrap();
+
+  let again = dedup(&options(&f)).await.unwrap();
+  assert_eq!(again.swapped_files, 0, "{again:?}");
+  assert_eq!(again.already_cloned, 2);
+
+  let memo = Memo::load(&f.state).unwrap();
+  let m = measure_with_memo(std::slice::from_ref(&f.root), 2, Some(&memo)).await.unwrap();
+  let s = Summary::new(&m);
+  assert_eq!(s.duplicate_groups, 1);
+  assert_eq!(s.reclaimable_bytes, 0);
+  assert_eq!(m.hashed_now, 0, "memo should have answered every hash");
+}
+
+#[tokio::test]
+async fn recently_written_files_are_left_alone() {
+  let f = fixture();
+  write(&f.c, &bytes(7));
+
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!(report.swapped_files, 1);
+  assert_eq!(report.skipped_recent, 1);
+}
+
+#[tokio::test]
+async fn a_file_with_an_unknown_hard_link_is_skipped() {
+  let f = fixture();
+  let outside = f.root.parent().unwrap().join("outside.rlib");
+  fs::hard_link(&f.c, &outside).unwrap();
+
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!(report.swapped_files, 1);
+  assert_eq!(report.skipped_links, 1);
+  assert_eq!(fs::metadata(&f.c).unwrap().ino(), fs::metadata(&outside).unwrap().ino());
+}
+
+#[tokio::test]
+async fn known_hard_links_are_all_replaced() {
+  let f = fixture();
+  let uplift = f.root.join("c/target/release/libserde.rlib");
+  fs::hard_link(&f.c, &uplift).unwrap();
+
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!(report.swapped_files, 2);
+  assert_eq!(report.skipped_links, 0);
+  assert_eq!(fs::read(&uplift).unwrap(), bytes(7));
+  assert_eq!(fs::metadata(&uplift).unwrap().nlink(), 1);
+  assert_eq!(fs::metadata(&f.c).unwrap().nlink(), 1);
+}
+
+#[tokio::test]
+async fn leftover_temp_files_from_a_crashed_run_are_removed() {
+  let f = fixture();
+  let temp = f.c.with_file_name("libserde-0123456789abcdef.rlib.damasmus-tmp");
+  write(&temp, b"partial");
+  damasmus::journal::Journal::open(&f.state).unwrap().intent(&temp).unwrap();
+
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!(report.recovered_temps, 1);
+  assert!(!temp.exists());
+}
+
+#[tokio::test]
+async fn prune_removes_incremental_units_older_than_the_limit() {
+  let dir = tempfile::tempdir().unwrap();
+  let t = dir.path().join("p/target");
+  cargo_target(&t);
+  let old = t.join("debug/incremental/old_crate-1a2b3c/s-1/dep-graph.bin");
+  let fresh = t.join("debug/incremental/fresh_crate-4d5e6f/s-1/dep-graph.bin");
+  write(&old, &[1u8; 1000]);
+  write(&fresh, &[2u8; 500]);
+  age(&old, 30 * 24 * 3600);
+  let deps = t.join("debug/deps/libx-0123456789abcdef.rlib");
+  write(&deps, b"x");
+  age(&deps, 30 * 24 * 3600);
+
+  let opts = PruneOptions {
+    roots: vec![dir.path().to_path_buf()],
+    threads: 2,
+    older_than: Duration::from_secs(14 * 24 * 3600),
+    dry_run: true,
+  };
+  let planned = prune(&opts).await.unwrap();
+  assert_eq!(planned.removed_units, 1);
+  assert_eq!(planned.removed_bytes, 1000);
+  assert!(old.exists());
+
+  let done = prune(&PruneOptions { dry_run: false, ..opts }).await.unwrap();
+  assert_eq!(done.removed_units, 1);
+  assert!(!t.join("debug/incremental/old_crate-1a2b3c").exists());
+  assert!(fresh.exists());
+  assert!(deps.exists());
+}

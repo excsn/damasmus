@@ -1,0 +1,246 @@
+use crate::clone;
+use crate::journal::Journal;
+use crate::measure::{Digest, FileAt, FileEntry, ScanError, measure_with_memo};
+use crate::memo::Memo;
+use crate::pool::Pool;
+
+use std::collections::HashMap;
+use std::fs::{self, FileTimes, Permissions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct DedupOptions {
+  pub roots: Vec<PathBuf>,
+  /// Holds the memo and the swap journal.
+  pub state_dir: PathBuf,
+  pub threads: usize,
+  /// Files written more recently than this are left alone, to keep clear of running builds.
+  pub min_age: Duration,
+  /// Plan and count, change nothing.
+  pub dry_run: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct DedupReport {
+  pub duplicate_groups: usize,
+  /// Inodes replaced by a clone of their group's kept file. A dry run counts what it would
+  /// replace.
+  pub swapped_files: usize,
+  pub swapped_bytes: u64,
+  pub already_cloned: usize,
+  pub skipped_recent: usize,
+  /// Hard-linked files with a link outside the scanned target dirs, where a swap frees nothing.
+  pub skipped_links: usize,
+  pub skipped_changed: usize,
+  pub skipped_other_volume: usize,
+  pub recovered_temps: usize,
+  pub errors: Vec<ScanError>,
+}
+
+/// The stat a file was hashed at. A swap goes ahead only while both files still match it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+  len: u64,
+  mtime_ns: i64,
+  ino: u64,
+}
+
+impl Stamp {
+  fn of(file: &FileEntry) -> Self {
+    Self {
+      len: file.len,
+      mtime_ns: file.mtime_ns,
+      ino: file.ino,
+    }
+  }
+
+  fn now(path: &Path) -> io::Result<Self> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(Self {
+      len: meta.len(),
+      mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+      ino: meta.ino(),
+    })
+  }
+}
+
+struct Swap {
+  at: FileAt,
+  keep: PathBuf,
+  keep_stamp: Stamp,
+  /// The inode's first path, then every other link to it.
+  paths: Vec<PathBuf>,
+  stamp: Stamp,
+  mode: u32,
+  atime_ns: i64,
+  mtime_ns: i64,
+}
+
+enum Outcome {
+  Swapped { at: FileAt, len: u64, ino: u64 },
+  Changed,
+  Failed(ScanError),
+}
+
+fn time(ns: i64) -> SystemTime {
+  if ns >= 0 {
+    UNIX_EPOCH + Duration::from_nanos(ns as u64)
+  } else {
+    UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs())
+  }
+}
+
+fn temp_for(path: &Path) -> PathBuf {
+  let mut name = path.file_name().unwrap_or_default().to_os_string();
+  name.push(".damasmus-tmp");
+  path.with_file_name(name)
+}
+
+/// Clones `swap.keep` over one path: clone to a temp beside it, give the temp the original's
+/// times and mode, re-check the original, rename.
+fn replace_one(swap: &Swap, path: &Path, journal: &Journal) -> io::Result<bool> {
+  let temp = temp_for(path);
+  let _ = fs::remove_file(&temp);
+  journal.intent(&temp)?;
+  let result = (|| {
+    clone::clone_file(&swap.keep, &temp)?;
+    let file = fs::File::options().write(true).open(&temp)?;
+    file.set_times(FileTimes::new().set_accessed(time(swap.atime_ns)).set_modified(time(swap.mtime_ns)))?;
+    drop(file);
+    fs::set_permissions(&temp, Permissions::from_mode(swap.mode & 0o7777))?;
+    if Stamp::now(&swap.keep)? != swap.keep_stamp || Stamp::now(path)? != swap.stamp {
+      return Ok(false);
+    }
+    fs::rename(&temp, path)?;
+    Ok(true)
+  })();
+  if !matches!(result, Ok(true)) {
+    let _ = fs::remove_file(&temp);
+  }
+  journal.done(&temp)?;
+  result
+}
+
+fn run_swap(swap: Swap, journal: &Journal, dry_run: bool) -> Outcome {
+  let failed = |path: &Path, e: io::Error| Outcome::Failed(ScanError::new(path, e));
+  match (Stamp::now(&swap.keep), Stamp::now(&swap.paths[0])) {
+    (Ok(keep), Ok(target)) if keep == swap.keep_stamp && target == swap.stamp => {}
+    (Err(e), _) => return failed(&swap.keep, e),
+    (_, Err(e)) => return failed(&swap.paths[0], e),
+    _ => return Outcome::Changed,
+  }
+  if dry_run {
+    return Outcome::Swapped {
+      at: swap.at,
+      len: swap.stamp.len,
+      ino: swap.stamp.ino,
+    };
+  }
+
+  for path in &swap.paths {
+    match replace_one(&swap, path, journal) {
+      Ok(true) => {}
+      Ok(false) => return Outcome::Changed,
+      Err(e) => return failed(path, e),
+    }
+  }
+  match Stamp::now(&swap.paths[0]) {
+    Ok(stamp) => Outcome::Swapped {
+      at: swap.at,
+      len: stamp.len,
+      ino: stamp.ino,
+    },
+    Err(e) => failed(&swap.paths[0], e),
+  }
+}
+
+/// Replaces every exact duplicate among the shareable files under `roots` with a clone of
+/// one kept copy, then saves the memo.
+pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
+  let mut report = DedupReport::default();
+  let journal = Journal::open(&options.state_dir)?;
+  report.recovered_temps = journal.recover()?;
+
+  let memo = Memo::load(&options.state_dir).unwrap_or_else(|_| Memo::empty());
+  let mut m = measure_with_memo(&options.roots, options.threads, Some(&memo)).await?;
+  drop(memo);
+  report.errors.append(&mut m.errors);
+
+  let mut groups: HashMap<(u64, Digest), Vec<FileAt>> = HashMap::new();
+  for (&at, &digest) in &m.hashes {
+    groups.entry((m.file(at).len, digest)).or_default().push(at);
+  }
+
+  let now_ns = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(i64::MAX, |d| d.as_nanos() as i64);
+  let min_age_ns = options.min_age.as_nanos() as i64;
+
+  let mut swaps = Vec::new();
+  for (_, mut members) in groups {
+    if members.len() < 2 {
+      continue;
+    }
+    report.duplicate_groups += 1;
+    members.sort_by(|a, b| m.file(*a).path.cmp(&m.file(*b).path));
+    let keep = m.file(members[0]);
+    for &at in &members[1..] {
+      let file = m.file(at);
+      if m.cloned.contains(&at) {
+        report.already_cloned += 1;
+      } else if file.dev != keep.dev {
+        report.skipped_other_volume += 1;
+      } else if now_ns - file.mtime_ns < min_age_ns {
+        report.skipped_recent += 1;
+      } else if file.nlink != 1 + file.links.len() as u64 {
+        report.skipped_links += 1;
+      } else {
+        let mut paths = vec![file.path.clone()];
+        paths.extend(file.links.iter().cloned());
+        swaps.push(Swap {
+          at,
+          keep: keep.path.clone(),
+          keep_stamp: Stamp::of(keep),
+          paths,
+          stamp: Stamp::of(file),
+          mode: file.mode,
+          atime_ns: file.atime_ns,
+          mtime_ns: file.mtime_ns,
+        });
+      }
+    }
+  }
+
+  let dry_run = options.dry_run;
+  let worker_journal = journal.clone();
+  let mut pool = Pool::new(options.threads, options.threads * 4, move |swap| {
+    run_swap(swap, &worker_journal, dry_run)
+  });
+  let outcomes = pool.run_all(swaps).await;
+  tokio::task::spawn_blocking(move || pool.shutdown())
+    .await
+    .map_err(io::Error::other)?;
+
+  for outcome in outcomes {
+    match outcome {
+      Outcome::Swapped { at, len, ino } => {
+        report.swapped_files += 1;
+        report.swapped_bytes += len;
+        if !dry_run {
+          m.cloned.insert(at);
+          m.targets[at.0].files[at.1].ino = ino;
+        }
+      }
+      Outcome::Changed => report.skipped_changed += 1,
+      Outcome::Failed(e) => report.errors.push(e),
+    }
+  }
+
+  if !dry_run {
+    Memo::save(&options.state_dir, m.memo_entries())?;
+  }
+  Ok(report)
+}

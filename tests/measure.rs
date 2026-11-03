@@ -58,6 +58,24 @@ async fn finds_only_cargo_target_dirs() {
 }
 
 #[tokio::test]
+async fn a_tag_written_by_cargo_marks_a_target_dir_without_rustc_info() {
+  let root = tempfile::tempdir().unwrap();
+  let modern = root.path().join("new/target");
+  write(&modern.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&modern.join("debug/deps/liba-1111111111111111.rlib"), b"a");
+  let venv = root.path().join("py/.venv");
+  write(
+    &venv.join("CACHEDIR.TAG"),
+    b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by uv.\n",
+  );
+  write(&venv.join(".rustc_info.json"), b"{}");
+
+  let m = measure(&[root.path().to_path_buf()], 2).await.unwrap();
+  let found: Vec<_> = m.targets.iter().map(|t| t.path.clone()).collect();
+  assert_eq!(found, vec![modern]);
+}
+
+#[tokio::test]
 async fn counts_each_inode_once() {
   let root = tempfile::tempdir().unwrap();
   fixture(root.path());
