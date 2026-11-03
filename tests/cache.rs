@@ -1,0 +1,212 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const DAMASMUS: &str = env!("CARGO_BIN_EXE_damasmus");
+
+struct Fixture {
+  _dir: tempfile::TempDir,
+  root: PathBuf,
+  store: PathBuf,
+  state: PathBuf,
+}
+
+fn write(path: &Path, text: &str) {
+  fs::create_dir_all(path.parent().unwrap()).unwrap();
+  fs::write(path, text).unwrap();
+}
+
+/// A library crate `shared` used by two binary projects, `p1` and `p2`.
+fn fixture() -> Fixture {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().canonicalize().unwrap();
+  write(
+    &root.join("shared/Cargo.toml"),
+    "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+  );
+  write(
+    &root.join("shared/src/lib.rs"),
+    "pub fn greeting() -> &'static str { include_str!(\"greeting.txt\") }\n",
+  );
+  write(&root.join("shared/src/greeting.txt"), "hello");
+  for p in ["p1", "p2"] {
+    write(
+      &root.join(format!("{p}/Cargo.toml")),
+      &format!(
+        "[package]\nname = \"{p}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = {{ path = \"../shared\" }}\n"
+      ),
+    );
+    write(
+      &root.join(format!("{p}/src/main.rs")),
+      "fn main() { println!(\"{}\", shared::greeting()); }\n",
+    );
+  }
+  Fixture {
+    store: root.join("store"),
+    state: root.join("state"),
+    root,
+    _dir: dir,
+  }
+}
+
+fn cargo(f: &Fixture, project: &str, args: &[&str]) -> Output {
+  Command::new("cargo")
+    .args(args)
+    .arg("--offline")
+    .current_dir(f.root.join(project))
+    .env("RUSTC_WRAPPER", DAMASMUS)
+    .env("DAMASMUS_MODE", "local")
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .env("CARGO_TARGET_DIR", f.root.join(format!("{project}/target")))
+    .env("CARGO_INCREMENTAL", "0")
+    .env_remove("RUSTFLAGS")
+    .output()
+    .unwrap()
+}
+
+fn ok(output: Output) -> String {
+  let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+  assert!(output.status.success(), "cargo failed:\n{stderr}");
+  stderr
+}
+
+/// Hit, miss and pass-through counts from `damasmus cache stats`.
+fn stats(f: &Fixture) -> (u64, u64, u64) {
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "stats"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  let text = String::from_utf8_lossy(&out.stdout).into_owned();
+  let count = |label: &str| -> u64 {
+    text
+      .lines()
+      .find_map(|l| l.strip_prefix(label))
+      .unwrap_or_else(|| panic!("no {label} in:\n{text}"))
+      .trim()
+      .parse()
+      .unwrap()
+  };
+  (count("Hits:"), count("Misses:"), count("Passed through:"))
+}
+
+fn run_bin(f: &Fixture, project: &str) -> String {
+  let out = Command::new(f.root.join(format!("{project}/target/debug/{project}")))
+    .output()
+    .unwrap();
+  assert!(out.status.success());
+  String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn a_second_project_gets_the_shared_crate_from_the_cache() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (0, 1), "shared is a miss, p1 is a binary");
+
+  ok(cargo(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 1));
+  assert_eq!(run_bin(&f, "p2"), "hello");
+}
+
+#[test]
+fn a_build_from_the_cache_is_fresh_on_the_next_build() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+
+  let again = ok(cargo(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "p2 rebuilt after a cache hit:\n{again}");
+  assert!(again.contains("Fresh shared"), "{again}");
+}
+
+#[test]
+fn changing_an_included_file_misses() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  write(&f.root.join("shared/src/greeting.txt"), "changed");
+
+  ok(cargo(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (0, 2), "include_str! input changed, so the key must differ");
+  assert_eq!(run_bin(&f, "p2"), "changed");
+}
+
+#[test]
+fn check_and_build_are_cached_separately() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["check"]));
+  ok(cargo(&f, "p2", &["check"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 1));
+
+  ok(cargo(&f, "p2", &["build"]));
+  let (_, misses, _) = stats(&f);
+  assert_eq!(misses, 2, "a metadata-only entry cannot answer a full build");
+  assert_eq!(run_bin(&f, "p2"), "hello");
+}
+
+#[test]
+fn a_compile_error_is_reported_and_not_stored() {
+  let f = fixture();
+  write(&f.root.join("shared/src/lib.rs"), "pub fn greeting() -> &'static str { 42 }\n");
+  let out = cargo(&f, "p1", &["build"]);
+  assert!(!out.status.success());
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(stderr.contains("mismatched types"), "{stderr}");
+
+  let out = cargo(&f, "p2", &["build"]);
+  assert!(!out.status.success());
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (0, 2));
+}
+
+#[test]
+fn warnings_are_replayed_on_a_hit() {
+  let f = fixture();
+  write(
+    &f.root.join("shared/src/lib.rs"),
+    "pub fn greeting() -> &'static str { let unused = 1; include_str!(\"greeting.txt\") }\n",
+  );
+  let first = ok(cargo(&f, "p1", &["build"]));
+  assert!(first.contains("unused variable"), "{first}");
+
+  let second = ok(cargo(&f, "p2", &["build"]));
+  assert!(second.contains("unused variable"), "the hit dropped the warning:\n{second}");
+  assert_eq!(stats(&f).0, 1);
+}
+
+#[test]
+fn a_repeat_hit_does_not_run_rustc() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+
+  let log = fs::read_to_string(f.state.join("cache-stats.log")).unwrap();
+  let hit = log.lines().find(|l| l.starts_with("H ")).expect("p2 hits shared");
+  assert!(hit.ends_with(" direct"), "the hit should come from the manifest, without a dep-info pass: {hit}");
+}
+
+#[test]
+fn adding_a_module_through_an_edit_misses_even_with_a_manifest() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  write(&f.root.join("shared/src/extra.rs"), "pub fn extra() -> u8 { 7 }\n");
+  write(
+    &f.root.join("shared/src/lib.rs"),
+    "pub mod extra;\npub fn greeting() -> &'static str { include_str!(\"greeting.txt\") }\n",
+  );
+  ok(cargo(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (0, 2));
+
+  write(&f.root.join("shared/src/extra.rs"), "pub fn extra() -> u8 { 8 }\n");
+  ok(cargo(&f, "p1", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (0, 3), "the new module is in the manifest now, so its edit misses");
+}

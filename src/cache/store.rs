@@ -1,0 +1,306 @@
+use crate::clone;
+use crate::measure::Digest;
+
+use std::fs::{self, FileTimes};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Stands in for the build's `--out-dir` inside stored `.d` files and replayed output, so an
+/// entry written by one target dir serves another.
+pub const OUT_DIR_TOKEN: &[u8] = b"@@DAMASMUS_OUT_DIR@@";
+
+/// A content-addressed directory of compile results: `<store>/<2 hex>/<64 hex>/` holding the
+/// output files, `stdout`, `stderr` and `last-used`.
+#[derive(Debug, Clone)]
+pub struct Store {
+  root: PathBuf,
+}
+
+/// One stored compile.
+pub struct Entry {
+  pub dir: PathBuf,
+}
+
+fn hex(key: &Digest) -> String {
+  key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+  if from.is_empty() {
+    return haystack.to_vec();
+  }
+  let mut out = Vec::with_capacity(haystack.len());
+  let mut i = 0;
+  while i < haystack.len() {
+    if haystack[i..].starts_with(from) {
+      out.extend_from_slice(to);
+      i += from.len();
+    } else {
+      out.push(haystack[i]);
+      i += 1;
+    }
+  }
+  out
+}
+
+/// Replaces the build's out-dir with the token.
+pub fn to_token(bytes: &[u8], out_dir: &Path) -> Vec<u8> {
+  replace(bytes, out_dir.as_os_str().as_bytes(), OUT_DIR_TOKEN)
+}
+
+/// Replaces the token with this build's out-dir.
+pub fn from_token(bytes: &[u8], out_dir: &Path) -> Vec<u8> {
+  replace(bytes, OUT_DIR_TOKEN, out_dir.as_os_str().as_bytes())
+}
+
+impl Store {
+  pub fn new(root: PathBuf) -> Self {
+    Self { root }
+  }
+
+  pub fn root(&self) -> &Path {
+    &self.root
+  }
+
+  pub fn entry_dir(&self, key: &Digest) -> PathBuf {
+    let hex = hex(key);
+    self.root.join(&hex[..2]).join(&hex)
+  }
+
+  /// The entry for `key` if it holds every file in `names`, marked as used now.
+  pub fn get(&self, key: &Digest, names: &[String]) -> Option<Entry> {
+    let dir = self.entry_dir(key);
+    if !names.iter().all(|name| dir.join(name).is_file()) || !dir.join("stderr").is_file() {
+      return None;
+    }
+    if let Ok(file) = fs::File::create(dir.join("last-used")) {
+      let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
+    }
+    Some(Entry { dir })
+  }
+
+  /// Stores a finished compile. `names` are files in `out_dir`; the `.d` file and the
+  /// captured output are stored with the out-dir replaced by the token. A concurrent writer
+  /// of the same key wins and this one is dropped.
+  pub fn put(&self, key: &Digest, out_dir: &Path, names: &[String], stdout: &[u8], stderr: &[u8]) -> io::Result<()> {
+    let tmp_root = self.root.join("tmp");
+    fs::create_dir_all(&tmp_root)?;
+    let temp = tmp_root.join(format!("{}.{}", hex(key), std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir(&temp)?;
+
+    let result = (|| {
+      for name in names {
+        let src = out_dir.join(name);
+        if name.ends_with(".d") {
+          fs::write(temp.join(name), to_token(&fs::read(&src)?, out_dir))?;
+        } else {
+          clone::clone_or_copy(&src, &temp.join(name))?;
+        }
+      }
+      fs::write(temp.join("stdout"), to_token(stdout, out_dir))?;
+      fs::write(temp.join("stderr"), to_token(stderr, out_dir))?;
+      fs::File::create(temp.join("last-used"))?;
+
+      let dest = self.entry_dir(key);
+      fs::create_dir_all(dest.parent().expect("entry dirs have a parent"))?;
+      match fs::rename(&temp, &dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.join("stderr").is_file() => Ok(()),
+        Err(e) => Err(e),
+      }
+    })();
+    let _ = fs::remove_dir_all(&temp);
+    result
+  }
+
+  fn manifest_path(&self, key: &Digest) -> PathBuf {
+    let hex = hex(key);
+    self.root.join("manifests").join(&hex[..2]).join(hex)
+  }
+
+  /// The files and environment variable names the last compile under this manifest key read.
+  pub fn manifest(&self, key: &Digest) -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let bytes = fs::read(self.manifest_path(key)).ok()?;
+    let mut files = Vec::new();
+    let mut env = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+      match line.split_first() {
+        Some((b'F', rest)) => files.push(PathBuf::from(std::ffi::OsStr::from_bytes(rest.get(1..)?))),
+        Some((b'E', rest)) => env.push(String::from_utf8(rest.get(1..)?.to_vec()).ok()?),
+        _ => {}
+      }
+    }
+    Some((files, env))
+  }
+
+  /// Records what a compile read, so the next lookup can skip the dep-info pass.
+  pub fn put_manifest(&self, key: &Digest, files: &[PathBuf], env: &[String]) -> io::Result<()> {
+    let mut out = Vec::new();
+    for file in files {
+      let bytes = file.as_os_str().as_bytes();
+      if bytes.contains(&b'\n') {
+        return Ok(());
+      }
+      out.extend_from_slice(b"F\t");
+      out.extend_from_slice(bytes);
+      out.push(b'\n');
+    }
+    for name in env {
+      out.extend_from_slice(b"E\t");
+      out.extend_from_slice(name.as_bytes());
+      out.push(b'\n');
+    }
+    let path = self.manifest_path(key);
+    fs::create_dir_all(path.parent().expect("manifests have a parent"))?;
+    let temp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&temp, out)?;
+    fs::rename(&temp, &path)
+  }
+
+  /// Every entry with its size in bytes and last use, for garbage collection.
+  pub fn entries(&self) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
+    let mut out = Vec::new();
+    let Ok(shards) = fs::read_dir(&self.root) else { return Ok(out) };
+    for shard in shards.flatten() {
+      if shard.file_name().len() != 2 || !shard.file_type()?.is_dir() {
+        continue;
+      }
+      for entry in fs::read_dir(shard.path())?.flatten() {
+        let dir = entry.path();
+        let mut size = 0;
+        for file in fs::read_dir(&dir)?.flatten() {
+          size += file.metadata().map_or(0, |m| m.len());
+        }
+        let used = fs::metadata(dir.join("last-used"))
+          .and_then(|m| m.modified())
+          .unwrap_or(SystemTime::UNIX_EPOCH);
+        out.push((dir, size, used));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Removes the least recently used entries until the store holds at most `budget` bytes.
+  /// Returns the entries and bytes removed.
+  pub fn gc(&self, budget: u64) -> io::Result<(usize, u64)> {
+    let mut entries = self.entries()?;
+    let mut total: u64 = entries.iter().map(|e| e.1).sum();
+    entries.sort_by_key(|e| e.2);
+    let mut removed = (0, 0);
+    for (dir, size, _) in entries {
+      if total <= budget {
+        break;
+      }
+      if fs::remove_dir_all(&dir).is_ok() {
+        total -= size;
+        removed.0 += 1;
+        removed.1 += size;
+      }
+    }
+    Ok(removed)
+  }
+}
+
+impl Entry {
+  /// Writes the entry's outputs into `out_dir` with this build's out-dir restored, each one
+  /// renamed into place, with a modification time of now.
+  pub fn restore(&self, out_dir: &Path, names: &[String]) -> io::Result<()> {
+    let now = SystemTime::now();
+    for name in names {
+      let src = self.dir.join(name);
+      let dest = out_dir.join(name);
+      let mut temp_name = dest.file_name().unwrap_or_default().to_os_string();
+      temp_name.push(format!(".damasmus-{}", std::process::id()));
+      let temp = dest.with_file_name(temp_name);
+      let _ = fs::remove_file(&temp);
+      let result = (|| {
+        if name.ends_with(".d") {
+          fs::write(&temp, from_token(&fs::read(&src)?, out_dir))?;
+        } else {
+          clone::clone_or_copy(&src, &temp)?;
+          let file = fs::File::options().write(true).open(&temp)?;
+          file.set_times(FileTimes::new().set_accessed(now).set_modified(now))?;
+        }
+        fs::rename(&temp, &dest)
+      })();
+      if result.is_err() {
+        let _ = fs::remove_file(&temp);
+      }
+      result?;
+    }
+    Ok(())
+  }
+
+  pub fn stdout(&self, out_dir: &Path) -> io::Result<Vec<u8>> {
+    Ok(from_token(&fs::read(self.dir.join("stdout"))?, out_dir))
+  }
+
+  pub fn stderr(&self, out_dir: &Path) -> io::Result<Vec<u8>> {
+    Ok(from_token(&fs::read(self.dir.join("stderr"))?, out_dir))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_out_dir_round_trips_through_the_token() {
+    let a = Path::new("/p1/target/debug/deps");
+    let b = Path::new("/p2/t/deps");
+    let text = b"/p1/target/debug/deps/libx-1.rmeta: src/lib.rs\n";
+    let stored = to_token(text, a);
+    assert_eq!(stored, b"@@DAMASMUS_OUT_DIR@@/libx-1.rmeta: src/lib.rs\n");
+    assert_eq!(from_token(&stored, b), b"/p2/t/deps/libx-1.rmeta: src/lib.rs\n");
+  }
+
+  #[test]
+  fn put_then_get_then_restore_into_another_out_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let first = dir.path().join("p1/deps");
+    let second = dir.path().join("p2/deps");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("libx-1.rlib"), b"rlib bytes").unwrap();
+    fs::write(first.join("x-1.d"), format!("{}/libx-1.rlib: src/lib.rs\n", first.display())).unwrap();
+
+    let names = vec!["libx-1.rlib".to_string(), "x-1.d".to_string()];
+    let key = [7u8; 32];
+    assert!(store.get(&key, &names).is_none());
+    store.put(&key, &first, &names, b"", format!("warning in {}", first.display()).as_bytes()).unwrap();
+
+    let entry = store.get(&key, &names).unwrap();
+    entry.restore(&second, &names).unwrap();
+    assert_eq!(fs::read(second.join("libx-1.rlib")).unwrap(), b"rlib bytes");
+    assert_eq!(
+      fs::read_to_string(second.join("x-1.d")).unwrap(),
+      format!("{}/libx-1.rlib: src/lib.rs\n", second.display())
+    );
+    assert_eq!(entry.stderr(&second).unwrap(), format!("warning in {}", second.display()).as_bytes());
+  }
+
+  #[test]
+  fn gc_removes_least_recently_used_entries_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("a.rlib"), vec![0u8; 1000]).unwrap();
+    let names = vec!["a.rlib".to_string()];
+    for k in 0..3u8 {
+      store.put(&[k; 32], &out, &names, b"", b"").unwrap();
+      let used = SystemTime::now() - std::time::Duration::from_secs(1000 - k as u64 * 100);
+      let file = fs::File::options().write(true).open(store.entry_dir(&[k; 32]).join("last-used")).unwrap();
+      file.set_times(FileTimes::new().set_modified(used)).unwrap();
+    }
+
+    let (removed, _) = store.gc(2000).unwrap();
+    assert_eq!(removed, 1);
+    assert!(!store.entry_dir(&[0; 32]).exists(), "the oldest entry goes first");
+    assert!(store.entry_dir(&[2; 32]).exists());
+  }
+}

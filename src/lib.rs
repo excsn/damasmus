@@ -6,6 +6,7 @@
 //! [`dedup::dedup`] replaces duplicates with copy-on-write clones of one kept copy and
 //! [`prune::prune`] removes stale incremental compilation state.
 
+pub mod cache;
 pub mod clone;
 pub mod config;
 pub mod dedup;

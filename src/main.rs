@@ -36,6 +36,11 @@ enum Command {
     #[arg(long)]
     list: bool,
   },
+  /// The rustc cache. Cargo uses it with `RUSTC_WRAPPER=damasmus`.
+  Cache {
+    #[command(subcommand)]
+    command: CacheCommand,
+  },
   /// Remove incremental compilation state of crates not rebuilt recently.
   Prune {
     roots: Vec<PathBuf>,
@@ -44,6 +49,22 @@ enum Command {
     /// Remove units whose newest file is older than this many days. Overrides the config.
     #[arg(long)]
     older_than_days: Option<u64>,
+  },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+  /// Hits, misses and pass-throughs recorded so far.
+  Stats {
+    /// Empty the stats log after printing it.
+    #[arg(long)]
+    reset: bool,
+  },
+  /// Remove least recently used entries until the store fits its budget.
+  Gc {
+    /// Budget in GiB. Overrides the config.
+    #[arg(long)]
+    budget_gib: Option<u64>,
   },
 }
 
@@ -126,6 +147,39 @@ async fn run(cli: Cli) -> Result<(), String> {
       }
       print_errors(&r.errors);
     }
+    Command::Cache { command } => {
+      let store = damasmus::cache::store::Store::new(config.store_dir());
+      match command {
+        CacheCommand::Stats { reset } => {
+          let t = damasmus::cache::stats::totals(&config.state_dir()).map_err(|e| e.to_string())?;
+          let entries = store.entries().map_err(|e| e.to_string())?;
+          let bytes: u64 = entries.iter().map(|e| e.1).sum();
+          println!("Store: {}", store.root().display());
+          println!("Entries: {} ({})", entries.len(), human(bytes));
+          println!("Hits: {}", t.hits);
+          println!("Misses: {}", t.misses);
+          println!("Failed compiles: {}", t.failed);
+          println!("Passed through: {}", t.passed_through);
+          if t.hits > 0 {
+            println!("Average hit: {} ms", t.hit_millis / t.hits as u128);
+          }
+          if t.misses > 0 {
+            println!("Average miss: {} ms", t.miss_millis / t.misses as u128);
+          }
+          for (reason, count) in &t.reasons {
+            println!("  {count} {reason}");
+          }
+          if reset {
+            damasmus::cache::stats::clear(&config.state_dir()).map_err(|e| e.to_string())?;
+          }
+        }
+        CacheCommand::Gc { budget_gib } => {
+          let budget = budget_gib.map_or_else(|| config.budget_bytes(), |g| g.saturating_mul(1 << 30));
+          let (removed, bytes) = store.gc(budget).map_err(|e| e.to_string())?;
+          println!("Removed {removed} entries, {}", human(bytes));
+        }
+      }
+    }
     Command::Prune {
       roots: given,
       dry_run,
@@ -154,9 +208,17 @@ async fn run(cli: Cli) -> Result<(), String> {
   Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-  match run(Cli::parse()).await {
+fn main() -> ExitCode {
+  let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+  if damasmus::cache::wrapper::invoked_as_wrapper(&args) {
+    std::process::exit(damasmus::cache::wrapper::run(args));
+  }
+  let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+  let result = match runtime {
+    Ok(runtime) => runtime.block_on(run(Cli::parse())),
+    Err(e) => Err(e.to_string()),
+  };
+  match result {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {
       eprintln!("damasmus: {e}");
