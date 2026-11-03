@@ -1,4 +1,4 @@
-# Usage Guide: damasmus
+# Usage Guide: DamasMus
 
 How to measure, dedup and prune Cargo target dirs and how to use the rustc cache.
 
@@ -6,7 +6,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 
 * [Core Concepts](#core-concepts)
 * [Quick Start](#quick-start)
-* [Configuring damasmus](#configuring-damasmus)
+* [Configuring DamasMus](#configuring-damasmus)
 * [Measuring Target Dirs](#measuring-target-dirs)
 * [Deduplicating Artifacts](#deduplicating-artifacts)
   * [What a Swap Keeps](#what-a-swap-keeps)
@@ -22,7 +22,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 
 ## Core Concepts
 
-* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG`. damasmus finds them under the roots you give it and never follows symlinks or enters `.git`.
+* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG`. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`.
 * **Shareable file**: a file under `deps/` or `build/`. The same crate built the same way gives the same bytes in every target dir.
 * **Clone**: a copy-on-write copy (APFS `clonefile`, Linux `FICLONE`) that shares its data blocks with the original until one of them is written.
 * **Swap**: replacing a duplicate file with a clone of the group's kept copy.
@@ -52,7 +52,7 @@ cargo build
 damasmus cache stats
 ```
 
-## Configuring damasmus
+## Configuring DamasMus
 
 Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional. Roots on the command line replace `roots`.
 
@@ -184,4 +184,4 @@ Concurrent builds share one store safely: entries go in by atomic rename and the
 
 Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when it cannot run. Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
 
-In wrapper mode damasmus exits with rustc's own exit code. A problem working out a key passes the compile through to rustc and records the reason in the stats log, so the cache never fails a build that rustc would pass.
+In wrapper mode DamasMus exits with rustc's own exit code. A problem working out a key passes the compile through to rustc and records the reason in the stats log, so the cache never fails a build that rustc would pass.

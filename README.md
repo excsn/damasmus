@@ -1,6 +1,6 @@
-# damasmus
+# DamasMus
 
-Reclaims disk from Rust build output and caches rustc's work across target dirs. It finds every Cargo target dir under a set of roots, measures them, replaces duplicate artifacts with copy-on-write clones and prunes stale incremental state. As Cargo's `RUSTC_WRAPPER` it caches library, proc-macro and build-script compiles in a content-addressed store that every project and worktree on the machine shares. macOS (APFS) and Linux (Btrfs, XFS). Not published yet. The task guide is [README.USAGE.md](README.USAGE.md).
+DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. Not published yet. The task guide is [README.USAGE.md](README.USAGE.md).
 
 ## Install
 
@@ -8,11 +8,18 @@ Reclaims disk from Rust build output and caches rustc's work across target dirs.
 cargo install --path .
 ```
 
-No features.
+Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
-## What to reach for
+## What it does
 
-| Problem | Piece |
+* **Measures** every Cargo target dir under the roots you give it: where the bytes go and how many are duplicates.
+* **Dedups** identical artifacts across target dirs by replacing them with copy-on-write clones. Cargo still sees the target dirs as fresh.
+* **Prunes** the incremental state of crates you haven't built in a while.
+* **Caches rustc** as Cargo's `RUSTC_WRAPPER`. Library, proc-macro and build-script compiles go into one store that every project on the machine shares, so a dependency built once is reused everywhere.
+
+## Commands
+
+| To | Run |
 |---|---|
 | See where the disk under your target dirs goes | `damasmus measure` |
 | Free the space duplicate artifacts take | `damasmus dedup` |
