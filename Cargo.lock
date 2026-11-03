@@ -519,7 +519,7 @@ checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "fst_incremental"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "fst",
  "memmap2",
