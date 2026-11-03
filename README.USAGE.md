@@ -235,7 +235,7 @@ Every miss records its key's inputs, one line each, in `explain/<package>.<crate
 damasmus cache gc --budget-gib 20
 ```
 
-Least recently used entries go first until the store fits. The server runs the same GC every 10 minutes against `cache.budget_gib`. An entry's size includes its stored session, which is often larger than the crate's outputs: snapfire fsr's store measured 4.2 GiB without sessions and 8.2 GiB with them.
+Each GC first compresses, with zstd, every stored file no target dir shares any more, then removes least recently used entries until the store fits. A hit on a compressed file decompresses it into place; a file a target dir still shares stays a clone, since it costs nothing extra. Compression needs to know what is shared, so it runs on macOS only. The server runs the same GC every 10 minutes against `cache.budget_gib`. An entry's size includes its stored session, which is often larger than the crate's outputs: snapfire fsr's store measured 4.2 GiB without sessions and 8.2 GiB with them.
 
 Stored outputs and sessions are clones of the build's files, so a new entry costs little extra disk until one side changes. `du` counts clones in full and overstates what the store costs on disk; `damasmus cache stats` reports the part no target dir shares.
 

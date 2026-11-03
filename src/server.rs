@@ -189,8 +189,14 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
       let store = store.clone();
       Box::pin(async move {
         match tokio::task::spawn_blocking(move || store.gc(budget)).await {
-          Ok(Ok((entries, bytes))) => {
-            tracing::info!(entries, bytes, "store gc");
+          Ok(Ok(report)) => {
+            tracing::info!(
+              compressed = report.compressed_files,
+              saved = report.compressed_saved,
+              entries = report.removed_entries,
+              bytes = report.removed_bytes,
+              "store gc"
+            );
             true
           }
           _ => false,

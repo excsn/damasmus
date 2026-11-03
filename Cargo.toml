@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 toml_edit = "0.25"
 tracing = "0.1"
 turnkeeper = "1"
+zstd = "0.14"
 
 [dev-dependencies]
 tempfile = "3"

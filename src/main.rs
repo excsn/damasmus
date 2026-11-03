@@ -321,8 +321,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         CacheCommand::Gc { budget_gib } => {
           let budget = budget_gib.map_or_else(|| config.budget_bytes(), |g| g.saturating_mul(1 << 30));
-          let (removed, bytes) = store.gc(budget).map_err(|e| e.to_string())?;
-          println!("Removed {removed} entries, {}", human(bytes));
+          let report = store.gc(budget).map_err(|e| e.to_string())?;
+          println!("Compressed {} files, saving {}", report.compressed_files, human(report.compressed_saved));
+          println!("Removed {} entries, {}", report.removed_entries, human(report.removed_bytes));
         }
       }
     }

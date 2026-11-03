@@ -670,3 +670,55 @@ fn a_declared_path_is_part_of_the_key() {
   let (hits, misses, _) = stats(&f);
   assert_eq!((hits, misses), (1, 2), "changed contents miss");
 }
+
+fn gc(f: &Fixture) -> String {
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "gc", "--budget-gib", "100"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stored_files(f: &Fixture, suffix: &str) -> usize {
+  fn walk(dir: &Path, suffix: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries
+      .flatten()
+      .map(|e| {
+        if e.path().is_dir() {
+          walk(&e.path(), suffix)
+        } else {
+          usize::from(e.file_name().to_string_lossy().ends_with(suffix))
+        }
+      })
+      .sum()
+  }
+  walk(&f.store, suffix)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gc_compresses_entries_no_target_dir_shares_and_they_still_hit() {
+  let f = fixture();
+  write(&f.root.join("shared/src/greeting.txt"), &"hello ".repeat(100_000));
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  gc(&f);
+  assert_eq!(stored_files(&f, ".zst"), 0, "entries p1 still shares stay as clones");
+
+  fs::remove_dir_all(f.root.join("p1/target")).unwrap();
+  let before = unshared_bytes(&f);
+  let report = gc(&f);
+  assert!(stored_files(&f, ".zst") > 0, "{report}");
+  let after = unshared_bytes(&f);
+  assert!(after * 2 < before, "compressed {before} unshared bytes only to {after}");
+
+  ok(cargo_incremental(&f, "p2", &["build"]));
+  assert_eq!(stats(&f).0, 1, "a compressed entry still hits");
+  assert!(run_bin(&f, "p2") == "hello ".repeat(100_000).trim_end(), "p2 prints the stored greeting");
+  assert_eq!(sessions(&f, "p2", "shared").len(), 1, "its session is restored too");
+  let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}

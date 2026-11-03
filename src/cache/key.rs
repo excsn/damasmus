@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Bumped whenever the key's inputs or the stored layout change, so old entries stop matching.
-const FORMAT: &[u8] = b"damasmus-cache-4";
+const FORMAT: &[u8] = b"damasmus-cache-5";
 
 /// Environment variables rustc reads itself, outside what dep-info records.
 const RUSTC_ENV: &[&str] = &[

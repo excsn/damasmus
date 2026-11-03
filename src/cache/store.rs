@@ -148,7 +148,7 @@ impl Store {
   /// The entry for `key` if it holds every file in `names`, marked as used now.
   pub fn get(&self, key: &Digest, names: &[String]) -> Option<Entry> {
     let dir = self.entry_dir(key);
-    if !names.iter().all(|name| dir.join(name).is_file()) || !dir.join("stderr").is_file() {
+    if !names.iter().all(|name| stored(&dir, name).is_some()) || !dir.join("stderr").is_file() {
       return None;
     }
     if let Ok(file) = fs::File::create(dir.join("last-used")) {
@@ -307,25 +307,135 @@ impl Store {
     Ok(Some(total))
   }
 
-  /// Removes the least recently used entries until the store holds at most `budget` bytes.
-  /// Returns the entries and bytes removed.
-  pub fn gc(&self, budget: u64) -> io::Result<(usize, u64)> {
+  /// Compresses every stored file no target dir shares, then removes the least recently used
+  /// entries until the store holds at most `budget` bytes.
+  pub fn gc(&self, budget: u64) -> io::Result<GcReport> {
+    let mut report = GcReport::default();
+    for (dir, _, _) in self.entries()? {
+      compact_tree(&dir, &mut report);
+    }
     let mut entries = self.entries()?;
     let mut total: u64 = entries.iter().map(|e| e.1).sum();
     entries.sort_by_key(|e| e.2);
-    let mut removed = (0, 0);
     for (dir, size, _) in entries {
       if total <= budget {
         break;
       }
       if fs::remove_dir_all(&dir).is_ok() {
         total -= size;
-        removed.0 += 1;
-        removed.1 += size;
+        report.removed_entries += 1;
+        report.removed_bytes += size;
       }
     }
-    Ok(removed)
+    Ok(report)
   }
+}
+
+/// What one [`Store::gc`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+  pub compressed_files: usize,
+  /// Bytes compression took off the files it compressed.
+  pub compressed_saved: u64,
+  pub removed_entries: usize,
+  pub removed_bytes: u64,
+}
+
+/// The suffix of a stored file compressed with zstd.
+const COMPRESSED: &str = ".zst";
+
+/// Files smaller than this stay as they are: compressing them saves at most a block.
+const COMPRESS_MIN: u64 = 4096;
+
+/// The stored copy of `name` in an entry dir, compressed or not.
+fn stored(dir: &Path, name: &str) -> Option<PathBuf> {
+  let plain = dir.join(name);
+  if plain.is_file() {
+    return Some(plain);
+  }
+  let packed = dir.join(format!("{name}{COMPRESSED}"));
+  packed.is_file().then_some(packed)
+}
+
+/// Writes a stored file to `dst`: decompressed when it was compressed, otherwise cloned.
+fn unpack(src: &Path, dst: &Path) -> io::Result<()> {
+  if src.extension().is_some_and(|e| e == "zst") {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::options().write(true).create_new(true).open(dst)?;
+    zstd::stream::copy_decode(&mut reader, &mut writer)
+  } else {
+    clone::clone_or_copy(src, dst)
+  }
+}
+
+/// [`unpack`] for every file under `src`, with compressed files losing their suffix.
+fn unpack_tree(src: &Path, dst: &Path) -> io::Result<()> {
+  fs::create_dir(dst)?;
+  for entry in fs::read_dir(src)? {
+    let entry = entry?;
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if entry.file_type()?.is_dir() {
+      unpack_tree(&entry.path(), &dst.join(&name))?;
+    } else {
+      unpack(&entry.path(), &dst.join(name.strip_suffix(COMPRESSED).unwrap_or(&name)))?;
+    }
+  }
+  Ok(())
+}
+
+/// Compresses the files under an entry dir that no target dir shares. A file still shared
+/// costs nothing extra and stays a clone. Captured output, dep-info and markers stay plain.
+fn compact_tree(dir: &Path, report: &mut GcReport) {
+  let Ok(entries) = fs::read_dir(dir) else { return };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+      compact_tree(&path, report);
+      continue;
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if name.ends_with(COMPRESSED) || name.ends_with(".d") || matches!(name.as_str(), "stdout" | "stderr" | "last-used") {
+      continue;
+    }
+    let Ok(len) = entry.metadata().map(|m| m.len()) else { continue };
+    if len < COMPRESS_MIN {
+      continue;
+    }
+    let Ok(Some(private)) = crate::space::private_size(&path) else { continue };
+    if private < len / 2 {
+      continue;
+    }
+    if let Ok(packed) = compress(&path) {
+      report.compressed_files += 1;
+      report.compressed_saved += len.saturating_sub(packed);
+    }
+  }
+}
+
+/// Replaces `path` with `path.zst`. Returns the compressed size.
+fn compress(path: &Path) -> io::Result<u64> {
+  let mut packed_name = path.file_name().unwrap_or_default().to_os_string();
+  packed_name.push(COMPRESSED);
+  let packed = path.with_file_name(&packed_name);
+  let temp = path.with_file_name({
+    let mut t = packed_name.clone();
+    t.push(format!(".tmp{}", std::process::id()));
+    t
+  });
+  let result = (|| {
+    let mut reader = fs::File::open(path)?;
+    let writer = fs::File::options().write(true).create_new(true).open(&temp)?;
+    let mut encoder = zstd::stream::Encoder::new(writer, 3)?;
+    io::copy(&mut reader, &mut encoder)?;
+    encoder.finish()?.sync_all()?;
+    fs::rename(&temp, &packed)?;
+    fs::remove_file(path)?;
+    Ok(fs::metadata(&packed)?.len())
+  })();
+  if result.is_err() {
+    let _ = fs::remove_file(&temp);
+  }
+  result
 }
 
 /// Bytes of every file under `dir` no clone shares, or `None` when the platform cannot say.
@@ -367,7 +477,7 @@ impl Entry {
       Err(e) => return Err(e),
     }
     fs::create_dir_all(incremental_root)?;
-    let result = clone::clone_tree(&crate_dir.path(), &dest);
+    let result = unpack_tree(&crate_dir.path(), &dest);
     if result.is_err() {
       let _ = fs::remove_dir_all(&dest);
     }
@@ -380,7 +490,7 @@ impl Entry {
     let out_dir = &roots.out_dir;
     let now = SystemTime::now();
     for name in names {
-      let src = self.dir.join(name);
+      let src = stored(&self.dir, name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.clone()))?;
       let dest = out_dir.join(name);
       let mut temp_name = dest.file_name().unwrap_or_default().to_os_string();
       temp_name.push(format!(".damasmus-{}", std::process::id()));
@@ -390,7 +500,7 @@ impl Entry {
         if name.ends_with(".d") {
           fs::write(&temp, roots.from_token(&fs::read(&src)?))?;
         } else {
-          clone::clone_or_copy(&src, &temp)?;
+          unpack(&src, &temp)?;
           let file = fs::File::options().write(true).open(&temp)?;
           file.set_times(FileTimes::new().set_accessed(now).set_modified(now))?;
         }
@@ -495,8 +605,8 @@ mod tests {
       file.set_times(FileTimes::new().set_modified(used)).unwrap();
     }
 
-    let (removed, _) = store.gc(2000).unwrap();
-    assert_eq!(removed, 1);
+    let report = store.gc(2000).unwrap();
+    assert_eq!(report.removed_entries, 1);
     assert!(!store.entry_dir(&[0; 32]).exists(), "the oldest entry goes first");
     assert!(store.entry_dir(&[2; 32]).exists());
   }
