@@ -1,4 +1,5 @@
 use super::args::{Invocation, split};
+use super::store::to_token;
 use crate::measure::Digest;
 
 use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Bumped whenever the key's inputs or the stored layout change, so old entries stop matching.
-const FORMAT: &[u8] = b"damasmus-cache-2";
+const FORMAT: &[u8] = b"damasmus-cache-3";
 
 /// Environment variables rustc reads itself, outside what dep-info records.
 const RUSTC_ENV: &[&str] = &[
@@ -154,6 +155,24 @@ fn which(program: &Path) -> Option<PathBuf> {
   })
 }
 
+/// The linker rustc will run, by `-C linker` or `cc`, as its resolved path, size and mtime.
+fn linker_identity(raw: &[OsString]) -> Vec<u8> {
+  let linker = split(raw)
+    .into_iter()
+    .filter(|a| matches!(a.flag.as_deref(), Some("-C") | Some("--codegen")))
+    .find_map(|a| a.value.to_string_lossy().strip_prefix("linker=").map(PathBuf::from))
+    .unwrap_or_else(|| PathBuf::from("cc"));
+  let resolved = which(&linker).unwrap_or(linker);
+  let meta = std::fs::metadata(&resolved).ok();
+  format!(
+    "{}\0{:?}\0{:?}",
+    resolved.display(),
+    meta.as_ref().map(|m| m.len()),
+    meta.and_then(|m| m.modified().ok())
+  )
+  .into_bytes()
+}
+
 /// Runs rustc with only `--emit=dep-info` into a scratch directory to learn every file and
 /// environment variable the real compile will read.
 pub fn dep_info_pass(rustc: &Path, raw: &[OsString], inv: &Invocation, scratch: &Path) -> io::Result<DepInfo> {
@@ -201,6 +220,8 @@ pub fn base(
   cwd: &Path,
   digests: &dyn Digests,
 ) -> io::Result<blake3::Hasher> {
+  let out_dir = inv.out_dir.clone().unwrap_or_default();
+  let norm = |bytes: &[u8]| to_token(bytes, &out_dir);
   let mut hasher = blake3::Hasher::new();
   field(&mut hasher, FORMAT);
   field(&mut hasher, version);
@@ -232,9 +253,9 @@ pub fn base(
       }
       Some(flag) => {
         field(&mut hasher, flag.as_bytes());
-        field(&mut hasher, value);
+        field(&mut hasher, &norm(value));
       }
-      None => field(&mut hasher, value),
+      None => field(&mut hasher, &norm(value)),
     }
   }
 
@@ -245,6 +266,11 @@ pub fn base(
       Some(value) => field(&mut hasher, value.as_bytes()),
       None => field(&mut hasher, b"\0unset"),
     }
+  }
+
+  if inv.links() {
+    field(&mut hasher, b"linker");
+    field(&mut hasher, &linker_identity(raw));
   }
 
   field(&mut hasher, b"static");
@@ -271,19 +297,26 @@ pub fn manifest_key(base: &blake3::Hasher) -> Digest {
 }
 
 /// The full key: [`base`] plus every source file by path and content and the environment
-/// the compile read.
-pub fn finish(base: &blake3::Hasher, cwd: &Path, dep_info: &DepInfo, digests: &dyn Digests) -> io::Result<Digest> {
+/// the compile read. Paths and values under the build root are taken relative to it, so a
+/// build script's `OUT_DIR` keys the same in every target dir while its contents still count.
+pub fn finish(
+  base: &blake3::Hasher,
+  cwd: &Path,
+  out_dir: &Path,
+  dep_info: &DepInfo,
+  digests: &dyn Digests,
+) -> io::Result<Digest> {
   let mut hasher = base.clone();
   field(&mut hasher, b"files");
   let paths: Vec<PathBuf> = dep_info.files.iter().map(|f| cwd.join(f)).collect();
   for (file, digest) in dep_info.files.iter().zip(digests.digest_many(&paths)) {
-    field(&mut hasher, file.as_os_str().as_bytes());
+    field(&mut hasher, &to_token(file.as_os_str().as_bytes(), out_dir));
     field(&mut hasher, &digest?);
   }
   field(&mut hasher, b"env");
   for (name, value) in &dep_info.env {
     field(&mut hasher, name.as_bytes());
-    field(&mut hasher, value.as_deref().unwrap_or("\0unset").as_bytes());
+    field(&mut hasher, &to_token(value.as_deref().unwrap_or("\0unset").as_bytes(), out_dir));
   }
   Ok(*hasher.finalize().as_bytes())
 }
@@ -333,7 +366,8 @@ mod tests {
     let raw: Vec<OsString> = args.split_whitespace().map(OsString::from).collect();
     let inv = Invocation::parse(&raw);
     let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &Fixed).unwrap();
-    finish(&base, Path::new(cwd), &DepInfo::default(), &Fixed).unwrap()
+    let out_dir = inv.out_dir.clone().unwrap_or_default();
+    finish(&base, Path::new(cwd), &out_dir, &DepInfo::default(), &Fixed).unwrap()
   }
 
   #[test]

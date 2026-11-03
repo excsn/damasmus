@@ -210,3 +210,88 @@ fn adding_a_module_through_an_edit_misses_even_with_a_manifest() {
   let (hits, misses, _) = stats(&f);
   assert_eq!((hits, misses), (0, 3), "the new module is in the manifest now, so its edit misses");
 }
+
+/// `shared` uses a derive from the proc-macro crate `mac`.
+fn proc_macro_fixture() -> Fixture {
+  let f = fixture();
+  write(
+    &f.root.join("mac/Cargo.toml"),
+    "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+  );
+  write(
+    &f.root.join("mac/src/lib.rs"),
+    "use proc_macro::TokenStream;\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream { \"42u32\".parse().unwrap() }\n",
+  );
+  write(
+    &f.root.join("shared/Cargo.toml"),
+    "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmac = { path = \"../mac\" }\n",
+  );
+  write(
+    &f.root.join("shared/src/lib.rs"),
+    "pub fn greeting() -> &'static str { if mac::answer!() == 42 { \"hello\" } else { \"no\" } }\n",
+  );
+  f
+}
+
+#[test]
+fn a_crate_using_a_proc_macro_hits_in_a_second_target_dir() {
+  let f = proc_macro_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (2, 2), "mac and shared both hit for p2");
+  assert_eq!(run_bin(&f, "p2"), "hello");
+
+  let again = ok(cargo(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}
+
+/// `shared` includes a file its build script writes into `OUT_DIR`.
+fn out_dir_fixture() -> Fixture {
+  let f = fixture();
+  write(
+    &f.root.join("shared/build.rs"),
+    "fn main() {\n  let out = std::env::var(\"OUT_DIR\").unwrap();\n  std::fs::write(format!(\"{out}/gen.rs\"), \"pub const WORD: &str = \\\"generated\\\";\").unwrap();\n}\n",
+  );
+  write(
+    &f.root.join("shared/src/lib.rs"),
+    "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\npub fn greeting() -> &'static str { WORD }\n",
+  );
+  f
+}
+
+#[test]
+fn a_crate_including_build_script_output_hits_in_a_second_target_dir() {
+  let f = out_dir_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (2, 2), "the build script and shared both hit: OUT_DIR differs only by target dir");
+  assert_eq!(run_bin(&f, "p2"), "generated");
+
+  let deps = f.root.join("p2/target/debug/deps");
+  let d = fs::read_dir(&deps)
+    .unwrap()
+    .flatten()
+    .find(|e| e.file_name().to_string_lossy().starts_with("shared-") && e.file_name().to_string_lossy().ends_with(".d"))
+    .unwrap();
+  let text = fs::read_to_string(d.path()).unwrap();
+  assert!(text.contains(&*f.root.join("p2/target").to_string_lossy()), "{text}");
+  assert!(!text.contains(&*f.root.join("p1/target").to_string_lossy()), "{text}");
+
+  let again = ok(cargo(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}
+
+#[test]
+fn a_build_script_compile_hits_in_a_second_target_dir() {
+  let f = out_dir_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let log = fs::read_to_string(f.state.join("cache-stats.log")).unwrap();
+  assert!(
+    log.lines().any(|l| l.starts_with("H ") && l.contains(" build_script_build")),
+    "the build script compile should hit:\n{log}"
+  );
+  assert_eq!(run_bin(&f, "p2"), "generated");
+}

@@ -10,6 +10,14 @@ use std::time::SystemTime;
 /// Stands in for the build's `--out-dir` inside stored `.d` files and replayed output, so an
 /// entry written by one target dir serves another.
 pub const OUT_DIR_TOKEN: &[u8] = b"@@DAMASMUS_OUT_DIR@@";
+/// Stands in for the profile directory holding `deps/`, which also holds every build
+/// script's `OUT_DIR`.
+pub const BUILD_ROOT_TOKEN: &[u8] = b"@@DAMASMUS_BUILD_ROOT@@";
+
+/// The profile directory of a Cargo `deps/` out-dir: `target/debug` for `target/debug/deps`.
+pub fn build_root(out_dir: &Path) -> Option<&Path> {
+  (out_dir.file_name()? == "deps").then(|| out_dir.parent()).flatten()
+}
 
 /// A content-addressed directory of compile results: `<store>/<2 hex>/<64 hex>/` holding the
 /// output files, `stdout`, `stderr` and `last-used`.
@@ -45,14 +53,22 @@ fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
   out
 }
 
-/// Replaces the build's out-dir with the token.
+/// Replaces the build's out-dir, then its build root, with their tokens.
 pub fn to_token(bytes: &[u8], out_dir: &Path) -> Vec<u8> {
-  replace(bytes, out_dir.as_os_str().as_bytes(), OUT_DIR_TOKEN)
+  let bytes = replace(bytes, out_dir.as_os_str().as_bytes(), OUT_DIR_TOKEN);
+  match build_root(out_dir) {
+    Some(root) => replace(&bytes, root.as_os_str().as_bytes(), BUILD_ROOT_TOKEN),
+    None => bytes,
+  }
 }
 
-/// Replaces the token with this build's out-dir.
+/// Replaces the tokens with this build's out-dir and build root.
 pub fn from_token(bytes: &[u8], out_dir: &Path) -> Vec<u8> {
-  replace(bytes, OUT_DIR_TOKEN, out_dir.as_os_str().as_bytes())
+  let bytes = replace(bytes, OUT_DIR_TOKEN, out_dir.as_os_str().as_bytes());
+  match build_root(out_dir) {
+    Some(root) => replace(&bytes, BUILD_ROOT_TOKEN, root.as_os_str().as_bytes()),
+    None => bytes,
+  }
 }
 
 impl Store {
@@ -121,9 +137,10 @@ impl Store {
     self.root.join("manifests").join(&hex[..2]).join(hex)
   }
 
-  /// The files and environment variable names the last compile under this manifest key read.
-  pub fn manifest(&self, key: &Digest) -> Option<(Vec<PathBuf>, Vec<String>)> {
-    let bytes = fs::read(self.manifest_path(key)).ok()?;
+  /// The files and environment variable names the last compile under this manifest key read,
+  /// with paths under the build root moved to this build's.
+  pub fn manifest(&self, key: &Digest, out_dir: &Path) -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let bytes = from_token(&fs::read(self.manifest_path(key)).ok()?, out_dir);
     let mut files = Vec::new();
     let mut env = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
@@ -137,7 +154,7 @@ impl Store {
   }
 
   /// Records what a compile read, so the next lookup can skip the dep-info pass.
-  pub fn put_manifest(&self, key: &Digest, files: &[PathBuf], env: &[String]) -> io::Result<()> {
+  pub fn put_manifest(&self, key: &Digest, out_dir: &Path, files: &[PathBuf], env: &[String]) -> io::Result<()> {
     let mut out = Vec::new();
     for file in files {
       let bytes = file.as_os_str().as_bytes();
@@ -156,7 +173,7 @@ impl Store {
     let path = self.manifest_path(key);
     fs::create_dir_all(path.parent().expect("manifests have a parent"))?;
     let temp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&temp, out)?;
+    fs::write(&temp, to_token(&out, out_dir))?;
     fs::rename(&temp, &path)
   }
 

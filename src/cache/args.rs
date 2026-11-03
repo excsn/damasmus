@@ -109,6 +109,8 @@ pub struct Invocation {
   pub static_libs: Vec<String>,
   /// Directories from `-L native=` and `-L all=` and bare `-L`.
   pub native_dirs: Vec<PathBuf>,
+  /// `-g` or a `-C debuginfo` other than 0 or `none`.
+  pub debuginfo: bool,
 }
 
 impl Invocation {
@@ -135,6 +137,8 @@ impl Invocation {
             inv.extra_filename = extra.to_string();
           } else if value.starts_with("incremental") {
             inv.incremental = true;
+          } else if let Some(level) = value.strip_prefix("debuginfo=") {
+            inv.debuginfo = !matches!(level, "0" | "none");
           }
         }
         Some("-l") => {
@@ -149,6 +153,7 @@ impl Invocation {
           Some(_) => {}
           None => inv.native_dirs.push(PathBuf::from(&value)),
         },
+        None if value == "-g" => inv.debuginfo = true,
         None if !value.starts_with('-') || value == "-" => inv.inputs.push(PathBuf::from(arg.value)),
         _ => {}
       }
@@ -173,8 +178,17 @@ impl Invocation {
     if self.incremental {
       return Some("incremental");
     }
-    if self.crate_types.is_empty() || !self.crate_types.iter().all(|t| t == "lib" || t == "rlib") {
-      return Some("crate type is not lib or rlib");
+    if self.build_script() {
+      if self.debuginfo {
+        return Some("build script with debug info");
+      }
+    } else if self.crate_types.is_empty()
+      || !self.crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib" | "proc-macro"))
+    {
+      return Some("crate type is not lib, rlib or proc-macro");
+    }
+    if self.links() && self.crate_types.len() > 1 {
+      return Some("proc-macro with another crate type");
     }
     if !self.emit.iter().any(|e| e == "dep-info") {
       return Some("no dep-info emitted");
@@ -183,6 +197,16 @@ impl Invocation {
       return Some("emits something other than dep-info, metadata or link");
     }
     None
+  }
+
+  /// A Cargo build script: a `bin` named `build_script_*`.
+  pub fn build_script(&self) -> bool {
+    self.crate_types == ["bin"] && self.crate_name.as_deref().is_some_and(|n| n.starts_with("build_script_"))
+  }
+
+  /// Whether rustc runs the system linker for this crate: proc-macros and build scripts.
+  pub fn links(&self) -> bool {
+    self.build_script() || self.crate_types.iter().any(|t| t == "proc-macro")
   }
 
   /// `crate_name` followed by `-C extra-filename`, the stem of every output.
@@ -195,7 +219,13 @@ impl Invocation {
     let stem = self.stem();
     let mut names = Vec::new();
     if self.emit.iter().any(|e| e == "link") {
-      names.push(format!("lib{stem}.rlib"));
+      if self.build_script() {
+        names.push(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+      } else if self.links() {
+        names.push(format!("lib{stem}.{}", std::env::consts::DLL_EXTENSION));
+      } else {
+        names.push(format!("lib{stem}.rlib"));
+      }
     }
     if self.emit.iter().any(|e| e == "metadata") {
       names.push(format!("lib{stem}.rmeta"));
@@ -236,12 +266,31 @@ mod tests {
   #[test]
   fn binaries_incremental_builds_and_probes_pass_through() {
     let bin = Invocation::parse(&args("--crate-name p1 src/main.rs --crate-type bin --emit=dep-info,link --out-dir /t"));
-    assert_eq!(bin.uncacheable(), Some("crate type is not lib or rlib"));
+    assert_eq!(bin.uncacheable(), Some("crate type is not lib, rlib or proc-macro"));
+
+    let mac = Invocation::parse(&args(
+      "--crate-name m src/lib.rs --crate-type proc-macro --emit=dep-info,link -C extra-filename=-1 --out-dir /t",
+    ));
+    assert_eq!(mac.uncacheable(), None);
+    assert_eq!(
+      mac.output_names(),
+      vec![format!("libm-1.{}", std::env::consts::DLL_EXTENSION), "m-1.d".to_string()]
+    );
 
     let inc = Invocation::parse(&args(
       "--crate-name s src/lib.rs --crate-type lib --emit=dep-info,link --out-dir /t -C incremental=/t/inc",
     ));
     assert_eq!(inc.uncacheable(), Some("incremental"));
+
+    let script = Invocation::parse(&args(
+      "--crate-name build_script_build build.rs --crate-type bin --emit=dep-info,link -C debuginfo=0 -C extra-filename=-9 --out-dir /t/build/x-9",
+    ));
+    assert_eq!(script.uncacheable(), None);
+    assert_eq!(script.output_names(), vec!["build_script_build-9", "build_script_build-9.d"]);
+    let debug_script = Invocation::parse(&args(
+      "--crate-name build_script_build build.rs --crate-type bin --emit=dep-info,link -C debuginfo=2 --out-dir /t",
+    ));
+    assert_eq!(debug_script.uncacheable(), Some("build script with debug info"));
 
     let probe = Invocation::parse(&args("- --crate-name ___ --print=file-names --crate-type bin"));
     assert_eq!(probe.uncacheable(), Some("--print"));

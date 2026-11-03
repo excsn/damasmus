@@ -81,10 +81,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
 
   if let Some(dep_info) = ctx
     .store
-    .manifest(&manifest)
+    .manifest(&manifest, &out_dir)
     .map(|(files, env)| key::from_manifest(files, env))
   {
-    if let Ok(key) = key::finish(&base, &cwd, &dep_info, digests.as_ref()) {
+    if let Ok(key) = key::finish(&base, &cwd, &out_dir, &dep_info, digests.as_ref()) {
       if serve(&ctx, &key, &out_dir, &names) {
         stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
         super::client::notify(&ctx, &key, true);
@@ -97,7 +97,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Ok((key, dep_info)) => {
       let env: Vec<String> = dep_info.env.keys().cloned().collect();
       if serve(&ctx, &key, &out_dir, &names) {
-        let _ = ctx.store.put_manifest(&manifest, &dep_info.files, &env);
+        let _ = ctx.store.put_manifest(&manifest, &out_dir, &dep_info.files, &env);
         stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "");
         super::client::notify(&ctx, &key, true);
         return 0;
@@ -125,7 +125,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let (key, files, env) = key;
   let detail = match ctx.store.put(&key, &out_dir, &names, &stdout, &stderr) {
     Ok(()) => {
-      let _ = ctx.store.put_manifest(&manifest, &files, &env);
+      let _ = ctx.store.put_manifest(&manifest, &out_dir, &files, &env);
       String::new()
     }
     Err(e) => format!("not stored: {e}"),
@@ -184,7 +184,8 @@ fn dep_info_key(
   let dep_info = key::dep_info_pass(rustc, args, inv, &scratch);
   let _ = std::fs::remove_dir_all(&scratch);
   let dep_info = dep_info?;
-  let key = key::finish(base, cwd, &dep_info, digests)?;
+  let out_dir = inv.out_dir.clone().unwrap_or_default();
+  let key = key::finish(base, cwd, &out_dir, &dep_info, digests)?;
   Ok((key, dep_info))
 }
 
