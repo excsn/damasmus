@@ -41,6 +41,19 @@ enum Command {
     #[command(subcommand)]
     command: CacheCommand,
   },
+  /// The cache server: holds file digests in memory and runs store GC. Wrappers start it
+  /// on their own; this runs it in the foreground.
+  Server {
+    /// Stop the running server.
+    #[arg(long)]
+    stop: bool,
+    /// Print the running server's counters.
+    #[arg(long)]
+    status: bool,
+    /// Exit after this many seconds without a request.
+    #[arg(long, default_value_t = 1800)]
+    idle_secs: u64,
+  },
   /// Remove incremental compilation state of crates not rebuilt recently.
   Prune {
     roots: Vec<PathBuf>,
@@ -146,6 +159,43 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
       }
       print_errors(&r.errors);
+    }
+    Command::Server { stop, status, idle_secs } => {
+      use damasmus::cache::client::Client;
+      use damasmus::cache::protocol::{Request, Response};
+      let state_dir = config.state_dir();
+      if stop || status {
+        let client = Client::connect(&state_dir).map_err(|e| format!("no server running: {e}"))?;
+        let request = if stop { Request::Stop } else { Request::Stats };
+        match client.request(&request).map_err(|e| e.to_string())? {
+          Response::Stats(s) => {
+            println!("pid {} up {} s", s.pid, s.uptime_secs);
+            println!("hits {} misses {}", s.hits, s.misses);
+            println!("digests from memo {} hashed {} memo entries {}", s.digests_from_memo, s.digests_hashed, s.memo_entries);
+          }
+          Response::Ok => println!("stopping"),
+          other => println!("{other:?}"),
+        }
+        return Ok(());
+      }
+      let log_config = std::env::var_os("DAMASMUS_LOG_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| damasmus::config::expand("~/.config/damasmus/logging.yaml"));
+      let _logging = if log_config.is_file() {
+        Some(fibre_logging::init::init_from_file(&log_config).map_err(|e| e.to_string())?)
+      } else {
+        None
+      };
+      damasmus::server::serve(damasmus::server::ServerOptions {
+        state_dir,
+        store_dir: config.store_dir(),
+        budget_bytes: config.budget_bytes(),
+        threads,
+        idle: Duration::from_secs(idle_secs),
+        gc_every: Duration::from_secs(600),
+      })
+      .await
+      .map_err(|e| e.to_string())?;
     }
     Command::Cache { command } => {
       let store = damasmus::cache::store::Store::new(config.store_dir());

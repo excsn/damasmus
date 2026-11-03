@@ -24,6 +24,11 @@ const RUSTC_ENV: &[&str] = &[
 /// Where file digests come from: hashed here, or answered by the server's memo.
 pub trait Digests {
   fn digest(&self, path: &Path) -> io::Result<Digest>;
+
+  /// Digests of every path, in order. The server answers these in one round trip.
+  fn digest_many(&self, paths: &[PathBuf]) -> Vec<io::Result<Digest>> {
+    paths.iter().map(|p| self.digest(p)).collect()
+  }
 }
 
 /// Hashes every file it is asked about.
@@ -201,7 +206,15 @@ pub fn base(
   field(&mut hasher, version);
   field(&mut hasher, cwd.as_os_str().as_bytes());
 
-  for arg in split(raw) {
+  let args = split(raw);
+  let extern_paths: Vec<PathBuf> = args
+    .iter()
+    .filter(|a| a.flag.as_deref() == Some("--extern"))
+    .filter_map(|a| a.value.to_string_lossy().split_once('=').map(|(_, path)| cwd.join(path)))
+    .collect();
+  let mut extern_digests = digests.digest_many(&extern_paths).into_iter();
+
+  for arg in args {
     let value = arg.value.as_bytes();
     match arg.flag.as_deref() {
       Some("--out-dir") => continue,
@@ -209,9 +222,10 @@ pub fn base(
       Some("--extern") => {
         field(&mut hasher, b"--extern");
         match arg.value.to_string_lossy().split_once('=') {
-          Some((name, path)) => {
+          Some((name, _)) => {
             field(&mut hasher, name.as_bytes());
-            field(&mut hasher, &digests.digest(&cwd.join(path))?);
+            let digest = extern_digests.next().ok_or_else(|| io::Error::other("extern digest missing"))??;
+            field(&mut hasher, &digest);
           }
           None => field(&mut hasher, value),
         }
@@ -261,9 +275,10 @@ pub fn manifest_key(base: &blake3::Hasher) -> Digest {
 pub fn finish(base: &blake3::Hasher, cwd: &Path, dep_info: &DepInfo, digests: &dyn Digests) -> io::Result<Digest> {
   let mut hasher = base.clone();
   field(&mut hasher, b"files");
-  for file in &dep_info.files {
+  let paths: Vec<PathBuf> = dep_info.files.iter().map(|f| cwd.join(f)).collect();
+  for (file, digest) in dep_info.files.iter().zip(digests.digest_many(&paths)) {
     field(&mut hasher, file.as_os_str().as_bytes());
-    field(&mut hasher, &digests.digest(&cwd.join(file))?);
+    field(&mut hasher, &digest?);
   }
   field(&mut hasher, b"env");
   for (name, value) in &dep_info.env {

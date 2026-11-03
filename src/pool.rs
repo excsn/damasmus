@@ -82,3 +82,45 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
     }
   }
 }
+
+/// Sync worker threads that answer one job at a time for many async callers, each reply on
+/// its own fibre oneshot.
+pub struct Service<J: Send + 'static, R: Send + 'static> {
+  jobs: AsyncSender<(J, fibre::oneshot::Sender<R>)>,
+}
+
+impl<J: Send + 'static, R: Send + 'static> Clone for Service<J, R> {
+  fn clone(&self) -> Self {
+    Self {
+      jobs: self.jobs.clone(),
+    }
+  }
+}
+
+impl<J: Send + 'static, R: Send + 'static> Service<J, R> {
+  pub fn new<F>(threads: usize, capacity: usize, work: F) -> Self
+  where
+    F: Fn(J) -> R + Send + Sync + 'static,
+  {
+    let (jobs, job_rx) = mpmc::bounded_async::<(J, fibre::oneshot::Sender<R>)>(capacity);
+    let job_rx = job_rx.to_sync();
+    let work = Arc::new(work);
+    for _ in 0..threads.max(1) {
+      let job_rx = job_rx.clone();
+      let work = Arc::clone(&work);
+      thread::spawn(move || {
+        while let Ok((job, reply)) = job_rx.recv() {
+          let _ = reply.send(work(job));
+        }
+      });
+    }
+    Self { jobs }
+  }
+
+  /// Runs `job` on a worker. `None` when the workers are gone.
+  pub async fn call(&self, job: J) -> Option<R> {
+    let (reply, answer) = fibre::oneshot::oneshot();
+    self.jobs.send((job, reply)).await.ok()?;
+    answer.recv().await.ok()
+  }
+}

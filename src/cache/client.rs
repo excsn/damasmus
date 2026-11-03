@@ -1,11 +1,116 @@
 use super::key::{Digests, Direct};
+use super::protocol::{Request, Response, from_hex, socket_path};
 use super::wrapper::Context;
 use crate::measure::Digest;
 
-/// File digests for one invocation.
-pub fn digests(_ctx: &Context) -> Box<dyn Digests> {
-  Box::new(Direct)
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long one request may take before the wrapper gives up on the server and hashes the
+/// rest itself.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a wrapper waits for a server it just started to come up.
+const STARTUP_WAIT: Duration = Duration::from_millis(1500);
+
+/// A connection to the damasmus server.
+pub struct Client {
+  stream: Mutex<BufReader<UnixStream>>,
 }
 
-/// Tells the server about a lookup's outcome.
-pub fn notify(_ctx: &Context, _key: &Digest, _hit: bool) {}
+impl Client {
+  pub fn connect(state_dir: &Path) -> io::Result<Self> {
+    let stream = UnixStream::connect(socket_path(state_dir))?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    Ok(Self {
+      stream: Mutex::new(BufReader::new(stream)),
+    })
+  }
+
+  /// Connects, starting a server when none answers.
+  pub fn connect_or_start(state_dir: &Path) -> io::Result<Self> {
+    if let Ok(client) = Self::connect(state_dir) {
+      return Ok(client);
+    }
+    crate::server::spawn_background(&std::env::current_exe()?)?;
+    let deadline = Instant::now() + STARTUP_WAIT;
+    loop {
+      match Self::connect(state_dir) {
+        Ok(client) => return Ok(client),
+        Err(e) if Instant::now() >= deadline => return Err(e),
+        Err(_) => std::thread::sleep(Duration::from_millis(15)),
+      }
+    }
+  }
+
+  pub fn request(&self, request: &Request) -> io::Result<Response> {
+    let mut stream = self.stream.lock().map_err(|_| io::Error::other("client lock poisoned"))?;
+    let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    line.push(b'\n');
+    stream.get_mut().write_all(&line)?;
+    let mut reply = String::new();
+    if stream.read_line(&mut reply)? == 0 {
+      return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed the connection"));
+    }
+    serde_json::from_str(&reply).map_err(io::Error::other)
+  }
+}
+
+/// Digests from the server, falling back to hashing here for any request it cannot answer.
+pub struct ServerDigests {
+  client: Client,
+}
+
+impl Digests for ServerDigests {
+  fn digest(&self, path: &Path) -> io::Result<Digest> {
+    self.digest_many(&[path.to_path_buf()]).pop().unwrap_or_else(|| Direct.digest(path))
+  }
+
+  fn digest_many(&self, paths: &[PathBuf]) -> Vec<io::Result<Digest>> {
+    if paths.is_empty() {
+      return Vec::new();
+    }
+    let answer = self.client.request(&Request::Digest { paths: paths.to_vec() });
+    match answer {
+      Ok(Response::Digests { digests }) if digests.len() == paths.len() => digests
+        .into_iter()
+        .zip(paths)
+        .map(|(digest, path)| match digest.as_deref().and_then(from_hex) {
+          Some(d) => Ok(d),
+          None => Direct.digest(path),
+        })
+        .collect(),
+      _ => paths.iter().map(|p| Direct.digest(p)).collect(),
+    }
+  }
+}
+
+/// Whether this invocation runs without the server: `DAMASMUS_MODE=local`.
+pub fn local_mode() -> bool {
+  std::env::var("DAMASMUS_MODE").is_ok_and(|m| m == "local")
+}
+
+/// File digests for one invocation: from the server in server mode, hashed here in local
+/// mode or when no server can be reached.
+pub fn digests(ctx: &Context) -> Box<dyn Digests> {
+  if local_mode() {
+    return Box::new(Direct);
+  }
+  match Client::connect_or_start(&ctx.state_dir) {
+    Ok(client) => Box::new(ServerDigests { client }),
+    Err(_) => Box::new(Direct),
+  }
+}
+
+/// Tells the server about a lookup's outcome. Best effort: a missing server changes nothing.
+pub fn notify(ctx: &Context, _key: &Digest, hit: bool) {
+  if local_mode() {
+    return;
+  }
+  if let Ok(client) = Client::connect(&ctx.state_dir) {
+    let _ = client.request(&Request::Outcome { hit });
+  }
+}

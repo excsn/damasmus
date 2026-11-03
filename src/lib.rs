@@ -16,4 +16,5 @@ pub mod memo;
 mod pool;
 pub mod prune;
 pub mod report;
+pub mod server;
 mod walk;

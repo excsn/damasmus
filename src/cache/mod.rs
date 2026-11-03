@@ -6,6 +6,7 @@
 pub mod args;
 pub mod client;
 pub mod key;
+pub mod protocol;
 pub mod stats;
 pub mod store;
 pub mod wrapper;
