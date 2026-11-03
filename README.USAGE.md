@@ -17,6 +17,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [Checking and Undoing an Install](#checking-and-undoing-an-install)
 * [Caching rustc](#caching-rustc)
   * [What Gets Cached](#what-gets-cached)
+  * [Sharing Across Checkouts](#sharing-across-checkouts)
   * [Reading Cache Stats](#reading-cache-stats)
   * [Keeping the Store Small](#keeping-the-store-small)
 * [Running the Server](#running-the-server)
@@ -171,11 +172,25 @@ On a miss rustc runs and its output reaches Cargo as it is written, so pipelinin
 
 Library (`lib`, `rlib`) and proc-macro crates, incremental or not, plus build scripts built without debug info. Binaries, `--print` probes and anything writing outside `--out-dir` pass straight to rustc.
 
-A hit on an incremental compile leaves that crate's `incremental/` dir as it was. The next edit compiles against that older state, so it reuses less than usual once.
+A hit on an incremental compile also restores the incremental session the stored compile wrote, in place of that crate's `incremental/` dir. The next edit reuses its type checking but redoes code generation, so it is slower than usual once.
 
-The key covers rustc's `-vV`, the working directory, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count. A library served from another target dir keeps that dir's path in the debug info of code from `OUT_DIR`.
+The key covers rustc's `-vV`, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count.
 
-Cargo runs rustc for a workspace's own crates from the workspace root, so a worktree at another path keys them differently and compiles them again. Dependencies from crates.io run from their own source dir and hit from any checkout.
+### Sharing Across Checkouts
+
+On a miss DamasMus adds these to rustc's arguments, here for a workspace at `/Users/me/work/app`:
+
+```text
+--remap-path-prefix=/Users/me/work/app=.
+--remap-path-prefix=/Users/me/work/app/target/debug=target/debug
+-C link-arg=-Wl,-install_name,@rpath/libmac-1f2e.dylib
+```
+
+The last one is for proc-macros on macOS only. Paths under the workspace are keyed relative to it, so a checkout of the same workspace at another path gets its crates from the store. Nothing it gets names the other checkout. A proc-macro dylib comes out byte-identical in every target dir.
+
+* Environment variable values keep their real paths, so a crate that reads `CARGO_MANIFEST_DIR` compiles again in each checkout.
+* Compiles that run from inside Cargo home, where crates.io and git dependencies sit, keep their real paths and key on that directory. Those paths are the same in every checkout.
+* Cargo gives a crate that a workspace takes by path from outside itself a different `-C metadata` in each checkout, so that crate and everything depending on it compile again.
 
 ### Reading Cache Stats
 

@@ -2,7 +2,7 @@
 
 `damasmus` is a rustc cache and Cargo target dir deduplicator written in Rust. It caches library, proc-macro, build-script and incremental compiles in one store that every project on the machine shares. It also replaces duplicate build artifacts with copy-on-write clones.
 
-**A second target dir of snapfire's FSR workspace, about 800 crates, builds in 28.8 s with DamasMus, against 47.7 s with no wrapper and 44.5 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all.
+**A second target dir of snapfire's FSR workspace, about 800 crates, builds in 24.4 s with DamasMus, against 60.1 s with no wrapper and 42.8 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all. A checkout of the same workspace at another path hits too.
 
 **Dedup freed 5.8 GiB across 29 target dirs on a working machine** without Cargo rebuilding anything afterwards.
 
@@ -12,15 +12,16 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 
 | Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
-| damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
-| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
-| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
-| snapfire fsr, empty cache | 49.13 s | 52.59 s | 50.09 s |
-| snapfire fsr, second target dir | 47.72 s | 44.53 s | **28.82 s** |
-| Edit `snapfire_fsr_ir` after a hit | 8.01 s | 13.06 s | 17.89 s |
-| Edit it again | 12.31 s | 12.41 s | 11.30 s |
-| Revert the edit | 11.59 s | 11.13 s | **5.99 s** |
+| damasmus, empty cache | 11.30 s | 12.96 s | 10.77 s |
+| damasmus, second target dir | 10.69 s | 10.65 s | **6.25 s** |
+| fst_incremental tests, empty cache | 8.92 s | 8.98 s | 8.63 s |
+| fst_incremental tests, second target dir | 9.11 s | 7.38 s | **4.57 s** |
+| snapfire fsr, empty cache | 58.25 s | 58.98 s | 50.87 s |
+| snapfire fsr, second target dir | 60.11 s | 42.78 s | **24.37 s** |
+| snapfire fsr, checkout at another path | 60.11 s | 42.91 s | **36.23 s** |
+| Edit `snapfire_fsr_ir` after a hit | 9.22 s | 13.39 s | 15.91 s |
+| Edit it again | 11.09 s | 12.44 s | 11.09 s |
+| Revert the edit | 12.87 s | 11.39 s | **6.87 s** |
 
 ## Install
 
@@ -63,11 +64,11 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 
 * sccache does not cache proc-macros or incremental compiles. DamasMus caches both.
 * sccache's server has frozen mid-build here and needed a restart.
-* sccache can match paths across checkouts with `SCCACHE_BASEDIRS`. DamasMus cannot.
+* DamasMus remaps the workspace and the target dir in rustc's output on its own, so a checkout at another path hits. sccache needs `SCCACHE_BASEDIRS` set to match paths across checkouts.
 
 ## Limits
 
-* The first edit after a hit compiles the edited crate and everything downstream of it without incremental reuse, once, since those crates came from the store with no incremental state.
-* A workspace's own crates key on the checkout's path, so a worktree at another path compiles them again. Dependencies from crates.io hit from any checkout.
+* The first edit after a hit is slower once. The store restores each crate's incremental session, so rustc reuses its type checking, but it redoes code generation for the edited crate and every crate downstream of it.
+* Crates a workspace takes by path from outside itself compile again in a checkout at another path, with every crate that depends on them. Cargo derives their `-C metadata` from where they sit.
+* Debug info and panic messages write the workspace path as `.` and the target dir as `target/<profile>`. A debugger finds the sources when started from the workspace root.
 * Binaries pass straight to rustc. Only build scripts built without debug info are cached.
-* A library served from another target dir keeps that dir's path in the debug info of code generated into `OUT_DIR`.
