@@ -362,7 +362,8 @@ fn unpack(src: &Path, dst: &Path) -> io::Result<()> {
   if src.extension().is_some_and(|e| e == "zst") {
     let mut reader = fs::File::open(src)?;
     let mut writer = fs::File::options().write(true).create_new(true).open(dst)?;
-    zstd::stream::copy_decode(&mut reader, &mut writer)
+    zstd::stream::copy_decode(&mut reader, &mut writer)?;
+    writer.set_permissions(reader.metadata()?.permissions())
   } else {
     clone::clone_or_copy(src, dst)
   }
@@ -425,6 +426,7 @@ fn compress(path: &Path) -> io::Result<u64> {
   let result = (|| {
     let mut reader = fs::File::open(path)?;
     let writer = fs::File::options().write(true).create_new(true).open(&temp)?;
+    writer.set_permissions(reader.metadata()?.permissions())?;
     let mut encoder = zstd::stream::Encoder::new(writer, 3)?;
     io::copy(&mut reader, &mut encoder)?;
     encoder.finish()?.sync_all()?;

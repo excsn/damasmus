@@ -722,3 +722,16 @@ fn gc_compresses_entries_no_target_dir_shares_and_they_still_hit() {
   let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
   assert!(!again.contains("Compiling"), "{again}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_compressed_build_script_keeps_its_executable_mode() {
+  let f = out_dir_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  fs::remove_dir_all(f.root.join("p1/target")).unwrap();
+  gc(&f);
+  assert!(stored_files(&f, ".zst") > 0);
+
+  ok(cargo(&f, "p2", &["build"]));
+  assert_eq!(run_bin(&f, "p2"), "generated");
+}
