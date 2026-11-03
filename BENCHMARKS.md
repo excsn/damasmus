@@ -13,35 +13,51 @@ Build times with no wrapper, sccache and DamasMus, plus what dedup frees.
 | DamasMus | local mode, an empty store per project |
 | Projects | damasmus `cargo build`, fst_incremental `cargo test --no-run`, snapfire fsr `cargo build` (about 800 crates), all dev profile |
 
-Every run in a table was taken in the same sitting. Each cache starts empty, builds into one fresh target dir, then builds into a second fresh target dir in the same checkout. The no-wrapper runs bracket the cached ones, one before and one after.
+Two sittings, both in high power mode: damasmus and fst_incremental in the first, snapfire fsr in the second. In each sitting every project ran in this order, each into its own fresh target dir:
+
+1. No wrapper.
+2. sccache with an empty cache.
+3. sccache into a second target dir.
+4. DamasMus with an empty store.
+5. DamasMus into a second target dir.
+6. No wrapper again.
+
+No wrapper has no cache, so in the tables its "empty cache" figure is run 1 and its "second target dir" figure is run 6.
 
 ## Fresh Builds
 
-| Run | damasmus | fst_incremental | snapfire fsr |
+The same rows as the README table.
+
+| Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| No wrapper | 8.94 s | 7.46 s | 49.13 s |
-| sccache, empty cache | 10.48 s | 8.08 s | 52.59 s |
-| sccache, second target dir | 9.37 s | 7.47 s | 44.53 s |
-| DamasMus, empty store | 8.82 s | 8.00 s | 50.09 s |
-| DamasMus, second target dir | **5.58 s** | **3.88 s** | **28.82 s** |
-| No wrapper | 8.56 s | 7.42 s | 47.72 s |
+| damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
+| damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
+| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
+| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
+| snapfire fsr, empty cache | 49.13 s | 52.59 s | 50.09 s |
+| snapfire fsr, second target dir | 47.72 s | 44.53 s | **28.82 s** |
 
-The snapfire fsr runs were a separate sitting from the other two projects.
-
-The binaries still compile and link in every DamasMus run. Everything else in the second target dir comes from the store.
+The commands are `cargo build` for damasmus and snapfire fsr and `cargo test --no-run` for fst_incremental. The binaries still compile and link in every DamasMus run. Everything else in the second target dir comes from the store.
 
 ## Edits and Reverts
 
-An edit in each tool's second target dir, a second edit, then a revert to the committed source. In damasmus the edited crate is `damasmus/src/lib.rs`, which only the damasmus binary depends on. In snapfire fsr it is `ir/src/lib.rs`, which most of the workspace depends on.
+After the six runs, each tool's second target dir took an edit, a second edit and a revert to the committed source. The no-wrapper column used the run 6 target dir. In snapfire fsr the edited file is `ir/src/lib.rs` (the `snapfire_fsr_ir` crate), which most of the workspace depends on. In damasmus it is `src/lib.rs`, which only the damasmus binary depends on.
+
+The README rows:
 
 | Change | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| damasmus, first edit | 1.80 s | 1.85 s | 2.63 s |
-| damasmus, second edit | 1.02 s | 0.98 s | 0.89 s |
-| damasmus, revert | 0.94 s | 0.90 s | **0.58 s** |
-| snapfire fsr, first edit | 8.01 s | 13.06 s | 17.89 s |
-| snapfire fsr, second edit | 12.31 s | 12.41 s | 11.30 s |
-| snapfire fsr, revert | 11.59 s | 11.13 s | **5.99 s** |
+| Edit `snapfire_fsr_ir` after a hit | 8.01 s | 13.06 s | 17.89 s |
+| Edit it again | 12.31 s | 12.41 s | 11.30 s |
+| Revert the edit | 11.59 s | 11.13 s | **5.99 s** |
+
+The same three steps on damasmus:
+
+| Change | No wrapper | sccache | DamasMus |
+|---|---|---|---|
+| Edit the damasmus lib after a hit | 1.80 s | 1.85 s | 2.63 s |
+| Edit it again | 1.02 s | 0.98 s | 0.89 s |
+| Revert the edit | 0.94 s | 0.90 s | **0.58 s** |
 
 * The first edit after a hit is slower once. The edited crate and every workspace crate downstream of it came from the store, so their `incremental/` dirs in that target dir are empty and rustc compiles them in full. In snapfire fsr that is about 10 s.
 * From the second edit on, incremental reuse is back and DamasMus matches a build with no wrapper.
