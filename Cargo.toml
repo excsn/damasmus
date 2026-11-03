@@ -19,7 +19,7 @@ clap = { version = "4", features = ["derive"] }
 fibre = { version = "0.6", default-features = false }
 fibre_cache = "0.4"
 fibre_logging = "0.5"
-fst_incremental = { version = "1", path = "../fst_incremental" }
+fst_incremental = "1.1"
 ironwal = "0.6"
 libc = "0.2"
 parking_lot = "0.12"

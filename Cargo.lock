@@ -519,7 +519,9 @@ checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "fst_incremental"
-version = "1.1.0"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "642732b4cae00ed97a12b48630b628b57425b6fb81010a6964e968e2b0a6f5fc"
 dependencies = [
  "fst",
  "memmap2",
