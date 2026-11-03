@@ -23,7 +23,7 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 ## Install
 
 ```sh
-cargo install --path .
+cargo install damasmus
 ```
 
 Runs on macOS (APFS) and Linux (Btrfs, XFS).
