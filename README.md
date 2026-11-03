@@ -1,6 +1,6 @@
 # DamasMus
 
-DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. The task guide is [README.USAGE.md](README.USAGE.md).
+DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. Start with [What it does](#what-it-does), then [Commands](#commands), [Results](#results) and [Limits](#limits).
 
 ## Install
 
@@ -19,6 +19,8 @@ Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 ## Commands
 
+Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
+
 | To | Run |
 |---|---|
 | See where the disk under your target dirs goes | `damasmus measure` |
@@ -32,34 +34,23 @@ Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 ## Results
 
-Apple M4 Pro, macOS, high power mode, rustc 1.98.1, sccache 0.18.0, both caches on local disk. Each cache started empty, built into one fresh target dir, then built again into a second fresh target dir in the same checkout. The no-wrapper column is two fresh builds.
+Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| damasmus `cargo build`, empty cache | 8.94 s | 10.48 s | 8.82 s |
-| damasmus `cargo build`, second target dir | 8.56 s | 9.37 s | **5.58 s** |
-| fst_incremental `cargo test --no-run`, empty cache | 7.46 s | 8.08 s | 8.00 s |
-| fst_incremental `cargo test --no-run`, second target dir | 7.42 s | 7.47 s | **3.88 s** |
-
-Editing the damasmus library in each second target dir, then putting it back:
-
-| Change | No wrapper | sccache | DamasMus |
-|---|---|---|---|
-| First edit after the cache hit | 1.80 s | 1.85 s | 2.63 s |
-| Second edit | 1.02 s | 0.98 s | 0.89 s |
-| Revert to the committed source | 0.94 s | 0.90 s | **0.58 s** |
-
-* The first edit after a hit is slower once, because the crate has no incremental state in that target dir yet. From the second edit on it matches a normal build.
-* Reverting an edit or switching back to a branch built before gets the crate from the store.
-* `damasmus dedup` on a working machine cloned 17,529 duplicate files across 29 target dirs and freed 5.8 GiB.
-* The store is larger than sccache's on disk: 544 MiB against 154 MiB for the damasmus build. sccache compresses its entries. DamasMus stores clones of the build's own files, which share blocks with the target dir they came from until either side changes, so `du` overstates what they cost.
+| damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
+| damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
+| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
+| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
+| Edit a workspace crate after a hit | 1.80 s | 1.85 s | 2.63 s |
+| Edit it again | 1.02 s | 0.98 s | 0.89 s |
+| Revert the edit | 0.94 s | 0.90 s | **0.58 s** |
 
 ## Compared with sccache
 
-* sccache does not cache incremental compiles or crates that invoke the linker, which includes every proc-macro. Its README lists both as known caveats. DamasMus caches both.
-* In the damasmus second target dir above, sccache hit 131 compiles and missed 20 but built no faster than no wrapper. It still compiled the 33 proc-macro, build-script and binary crates it passes through on every build.
-* sccache's server has frozen in the middle of Rust builds here and needed a restart before builds would finish.
-* sccache can match paths across checkouts with `SCCACHE_BASEDIRS`. DamasMus has no equivalent.
+* sccache does not cache proc-macros or incremental compiles. DamasMus caches both.
+* sccache's server has frozen mid-build here and needed a restart.
+* sccache can match paths across checkouts with `SCCACHE_BASEDIRS`. DamasMus cannot.
 
 ## Limits
 
