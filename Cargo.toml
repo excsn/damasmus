@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Reclaims disk from Rust build output: finds Cargo target dirs, measures them and dedups identical artifacts."
 rust-version = "1.85"
+include = [
+  "/src/**",
+  "/Cargo.toml",
+  "/README.md",
+  "/README.USAGE.md",
+  "/BENCHMARKS.md",
+]
 
 [dependencies]
 blake3 = "1"
