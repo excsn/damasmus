@@ -294,6 +294,19 @@ impl Store {
     Ok(out)
   }
 
+  /// The entries' bytes no clone in a target dir shares: what deleting them would free.
+  /// `None` when the platform cannot say.
+  pub fn unshared_bytes(&self) -> io::Result<Option<u64>> {
+    let mut total = 0;
+    for (dir, _, _) in self.entries()? {
+      match tree_private_size(&dir) {
+        Some(bytes) => total += bytes,
+        None => return Ok(None),
+      }
+    }
+    Ok(Some(total))
+  }
+
   /// Removes the least recently used entries until the store holds at most `budget` bytes.
   /// Returns the entries and bytes removed.
   pub fn gc(&self, budget: u64) -> io::Result<(usize, u64)> {
@@ -313,6 +326,19 @@ impl Store {
     }
     Ok(removed)
   }
+}
+
+/// Bytes of every file under `dir` no clone shares, or `None` when the platform cannot say.
+fn tree_private_size(dir: &Path) -> Option<u64> {
+  let Ok(entries) = fs::read_dir(dir) else { return Some(0) };
+  let mut total = 0;
+  for entry in entries.flatten() {
+    total += match entry.file_type() {
+      Ok(t) if t.is_dir() => tree_private_size(&entry.path())?,
+      _ => crate::space::private_size(&entry.path()).ok().flatten()?,
+    };
+  }
+  Some(total)
 }
 
 fn tree_size(dir: &Path) -> u64 {

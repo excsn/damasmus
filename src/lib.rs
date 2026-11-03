@@ -19,4 +19,5 @@ pub mod prune;
 pub mod report;
 pub mod server;
 pub mod service;
+pub mod space;
 mod walk;

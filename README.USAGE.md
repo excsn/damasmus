@@ -200,9 +200,10 @@ The last one is for proc-macros on macOS only. Paths under the workspace are key
 ```sh
 damasmus cache stats
 damasmus cache stats --reset
+damasmus cache stats --bytes
 ```
 
-Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir.
+Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir. On macOS it also prints how much of the store no target dir shares, which is what deleting the store would free: a stored file is a clone of the build's own and costs nothing extra until one side is replaced. `--bytes` prints sizes in bytes.
 
 ### Explaining a Miss
 
@@ -228,7 +229,7 @@ damasmus cache gc --budget-gib 20
 
 Least recently used entries go first until the store fits. The server runs the same GC every 10 minutes against `cache.budget_gib`. An entry's size includes its stored session, which is often larger than the crate's outputs: snapfire fsr's store measured 4.2 GiB without sessions and 8.2 GiB with them.
 
-Stored outputs and sessions are clones of the build's files, so a new entry costs little extra disk until one side changes. `du` counts clones in full and overstates what the store costs on disk.
+Stored outputs and sessions are clones of the build's files, so a new entry costs little extra disk until one side changes. `du` counts clones in full and overstates what the store costs on disk; `damasmus cache stats` reports the part no target dir shares.
 
 ## Running the Server
 

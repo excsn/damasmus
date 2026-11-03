@@ -87,6 +87,9 @@ enum CacheCommand {
     /// Empty the stats log after printing it.
     #[arg(long)]
     reset: bool,
+    /// Print sizes in bytes.
+    #[arg(long)]
+    bytes: bool,
   },
   /// Which key inputs changed between a crate's newest miss and the closest earlier one.
   Explain {
@@ -258,12 +261,16 @@ async fn run(cli: Cli) -> Result<(), String> {
     Command::Cache { command } => {
       let store = damasmus::cache::store::Store::new(config.store_dir());
       match command {
-        CacheCommand::Stats { reset } => {
+        CacheCommand::Stats { reset, bytes: in_bytes } => {
           let t = damasmus::cache::stats::totals(&config.state_dir()).map_err(|e| e.to_string())?;
           let entries = store.entries().map_err(|e| e.to_string())?;
           let bytes: u64 = entries.iter().map(|e| e.1).sum();
           println!("Store: {}", store.root().display());
-          println!("Entries: {} ({})", entries.len(), human(bytes));
+          let size = |b: u64| if in_bytes { format!("{b} bytes") } else { human(b) };
+          println!("Entries: {} ({})", entries.len(), size(bytes));
+          if let Some(unshared) = store.unshared_bytes().map_err(|e| e.to_string())? {
+            println!("Not shared with target dirs: {}", size(unshared));
+          }
           println!("Hits: {}", t.hits);
           if t.hits_after_waiting > 0 {
             println!("Hits after waiting: {}", t.hits_after_waiting);

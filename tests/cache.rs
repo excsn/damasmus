@@ -596,3 +596,40 @@ fn two_builds_at_once_compile_a_shared_crate_once() {
   assert_eq!(run_bin(&f, "p1"), "hello");
   assert_eq!(run_bin(&f, "p2"), "hello");
 }
+
+/// The store's bytes not shared with any target dir, from `damasmus cache stats`.
+#[cfg(target_os = "macos")]
+fn unshared_bytes(f: &Fixture) -> u64 {
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "stats", "--bytes"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  let text = String::from_utf8_lossy(&out.stdout).into_owned();
+  text
+    .lines()
+    .find_map(|l| l.strip_prefix("Not shared with target dirs:"))
+    .unwrap_or_else(|| panic!("no unshared bytes in:\n{text}"))
+    .trim()
+    .trim_end_matches(" bytes")
+    .parse()
+    .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_store_counts_only_the_bytes_no_target_dir_shares() {
+  let f = fixture();
+  write(&f.root.join("shared/src/greeting.txt"), &"a".repeat(1 << 20));
+  ok(cargo(&f, "p1", &["build"]));
+  let rlib = output_named(&f.root.join("p1/target/debug/deps"), "libshared-", ".rlib");
+  let rlib_len = fs::metadata(&rlib).unwrap().len();
+  assert!(rlib_len >= 1 << 20, "{rlib_len}");
+  let shared = unshared_bytes(&f);
+  assert!(shared < rlib_len / 2, "the stored rlib shares its blocks with p1's: {shared} unshared, rlib {rlib_len}");
+
+  fs::remove_dir_all(f.root.join("p1/target")).unwrap();
+  let alone = unshared_bytes(&f);
+  assert!(alone >= rlib_len, "with p1's target dir gone the store holds the rlib alone: {alone} unshared, rlib {rlib_len}");
+}
