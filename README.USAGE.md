@@ -129,9 +129,13 @@ On a miss rustc runs and its output reaches Cargo as it is written, so pipelinin
 
 ### What Gets Cached
 
-Library (`lib`, `rlib`) and proc-macro crates built without incremental compilation, which covers every dependency, plus build scripts built without debug info. Binaries, incremental builds, `--print` probes and anything writing outside `--out-dir` pass straight to rustc.
+Library (`lib`, `rlib`) and proc-macro crates, incremental or not, plus build scripts built without debug info. Binaries, `--print` probes and anything writing outside `--out-dir` pass straight to rustc.
+
+A hit on an incremental compile leaves that crate's `incremental/` dir as it was. The next edit compiles against that older state, so it reuses less than usual once.
 
 The key covers rustc's `-vV`, the working directory, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count. A library served from another target dir keeps that dir's path in the debug info of code from `OUT_DIR`.
+
+Cargo runs rustc for a workspace's own crates from the workspace root, so a worktree at another path keys them differently and compiles them again. Dependencies from crates.io run from their own source dir and hit from any checkout.
 
 ### Reading Cache Stats
 

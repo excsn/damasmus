@@ -32,6 +32,6 @@ Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 ## Limits
 
-* Incremental builds pass straight to rustc, so a workspace's own crates in dev builds are not cached.
+* A workspace's own crates key on the checkout's path, so a worktree at another path compiles them again. Dependencies from crates.io hit from any checkout.
 * Binaries pass straight to rustc. Only build scripts built without debug info are cached.
 * A library served from another target dir keeps that dir's path in the debug info of code generated into `OUT_DIR`.

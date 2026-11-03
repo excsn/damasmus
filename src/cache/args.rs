@@ -99,7 +99,6 @@ pub struct Invocation {
   pub emit: Vec<String>,
   pub out_dir: Option<PathBuf>,
   pub extra_filename: String,
-  pub incremental: bool,
   pub inputs: Vec<PathBuf>,
   pub prints: bool,
   pub output_file: bool,
@@ -135,8 +134,6 @@ impl Invocation {
         Some("-C") | Some("--codegen") => {
           if let Some(extra) = value.strip_prefix("extra-filename=") {
             inv.extra_filename = extra.to_string();
-          } else if value.starts_with("incremental") {
-            inv.incremental = true;
           } else if let Some(level) = value.strip_prefix("debuginfo=") {
             inv.debuginfo = !matches!(level, "0" | "none");
           }
@@ -174,9 +171,6 @@ impl Invocation {
     }
     if self.out_dir.is_none() || self.output_file || self.emit_paths {
       return Some("output path not in --out-dir");
-    }
-    if self.incremental {
-      return Some("incremental");
     }
     if self.build_script() {
       if self.debuginfo {
@@ -264,7 +258,7 @@ mod tests {
   }
 
   #[test]
-  fn binaries_incremental_builds_and_probes_pass_through() {
+  fn binaries_and_probes_pass_through_and_incremental_builds_are_cached() {
     let bin = Invocation::parse(&args("--crate-name p1 src/main.rs --crate-type bin --emit=dep-info,link --out-dir /t"));
     assert_eq!(bin.uncacheable(), Some("crate type is not lib, rlib or proc-macro"));
 
@@ -280,7 +274,7 @@ mod tests {
     let inc = Invocation::parse(&args(
       "--crate-name s src/lib.rs --crate-type lib --emit=dep-info,link --out-dir /t -C incremental=/t/inc",
     ));
-    assert_eq!(inc.uncacheable(), Some("incremental"));
+    assert_eq!(inc.uncacheable(), None);
 
     let script = Invocation::parse(&args(
       "--crate-name build_script_build build.rs --crate-type bin --emit=dep-info,link -C debuginfo=0 -C extra-filename=-9 --out-dir /t/build/x-9",

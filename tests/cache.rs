@@ -50,6 +50,14 @@ fn fixture() -> Fixture {
 }
 
 fn cargo(f: &Fixture, project: &str, args: &[&str]) -> Output {
+  cargo_with(f, project, args, false)
+}
+
+fn cargo_incremental(f: &Fixture, project: &str, args: &[&str]) -> Output {
+  cargo_with(f, project, args, true)
+}
+
+fn cargo_with(f: &Fixture, project: &str, args: &[&str], incremental: bool) -> Output {
   Command::new("cargo")
     .args(args)
     .arg("--offline")
@@ -59,7 +67,7 @@ fn cargo(f: &Fixture, project: &str, args: &[&str]) -> Output {
     .env("DAMASMUS_STORE", &f.store)
     .env("DAMASMUS_STATE_DIR", &f.state)
     .env("CARGO_TARGET_DIR", f.root.join(format!("{project}/target")))
-    .env("CARGO_INCREMENTAL", "0")
+    .env("CARGO_INCREMENTAL", if incremental { "1" } else { "0" })
     .env_remove("RUSTFLAGS")
     .output()
     .unwrap()
@@ -324,4 +332,43 @@ fn a_miss_runs_rustc_once() {
   let shared = calls.lines().filter(|l| l.contains("--crate-name shared")).count();
   assert_eq!(shared, 1, "rustc ran {shared} times for one miss:\n{calls}");
   assert_eq!(stats(&f).1, 1);
+}
+
+#[test]
+fn an_incremental_library_hits_in_a_second_target_dir() {
+  let f = fixture();
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  ok(cargo_incremental(&f, "p2", &["build"]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 1), "shared hits for p2");
+  assert_eq!(run_bin(&f, "p2"), "hello");
+
+  let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}
+
+fn library(word: &str) -> String {
+  format!(
+    "pub fn greeting() -> &'static str {{ pick(\"{word}\") }}\n\
+     fn pick(w: &'static str) -> &'static str {{ if w.is_empty() {{ other() }} else {{ w }} }}\n\
+     fn other() -> &'static str {{ \"empty\" }}\n"
+  )
+}
+
+#[test]
+fn an_edit_after_an_incremental_hit_compiles_against_the_older_incremental_state() {
+  let f = fixture();
+  write(&f.root.join("shared/src/lib.rs"), &library("a"));
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  write(&f.root.join("shared/src/lib.rs"), &library("b"));
+  ok(cargo_incremental(&f, "p2", &["build"]));
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  assert_eq!(stats(&f).0, 1, "p1 gets b from the cache while its incremental state is still a");
+  assert_eq!(run_bin(&f, "p1"), "b");
+
+  write(&f.root.join("shared/src/lib.rs"), &library("c"));
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  assert_eq!(run_bin(&f, "p1"), "c");
+  ok(cargo_incremental(&f, "p2", &["build"]));
+  assert_eq!(run_bin(&f, "p2"), "c");
 }
