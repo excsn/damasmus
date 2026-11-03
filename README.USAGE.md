@@ -1,0 +1,187 @@
+# Usage Guide: damasmus
+
+How to measure, dedup and prune Cargo target dirs and how to use the rustc cache.
+
+## Table of Contents
+
+* [Core Concepts](#core-concepts)
+* [Quick Start](#quick-start)
+* [Configuring damasmus](#configuring-damasmus)
+* [Measuring Target Dirs](#measuring-target-dirs)
+* [Deduplicating Artifacts](#deduplicating-artifacts)
+  * [What a Swap Keeps](#what-a-swap-keeps)
+  * [What a Swap Skips](#what-a-swap-skips)
+* [Pruning Incremental State](#pruning-incremental-state)
+* [Caching rustc](#caching-rustc)
+  * [What Gets Cached](#what-gets-cached)
+  * [Reading Cache Stats](#reading-cache-stats)
+  * [Keeping the Store Small](#keeping-the-store-small)
+* [Running the Server](#running-the-server)
+* [Using the Cache in CI and Containers](#using-the-cache-in-ci-and-containers)
+* [Error Handling](#error-handling)
+
+## Core Concepts
+
+* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG`. damasmus finds them under the roots you give it and never follows symlinks or enters `.git`.
+* **Shareable file**: a file under `deps/` or `build/`. The same crate built the same way gives the same bytes in every target dir.
+* **Clone**: a copy-on-write copy (APFS `clonefile`, Linux `FICLONE`) that shares its data blocks with the original until one of them is written.
+* **Swap**: replacing a duplicate file with a clone of the group's kept copy.
+* **Memo**: the record of each hashed file's length, mtime, inode and digest in the state dir. A rescan hashes only what changed.
+* **Journal**: an ironwal log of swaps in progress, so an interrupted run's temp files are removed on the next start.
+* **Incremental unit**: one `incremental/<crate>-<hash>` directory.
+* **Store**: the content-addressed directory of compile results the cache serves from.
+* **Key**: the BLAKE3 hash that names a compile in the store.
+* **Manifest**: the files and environment variables a compile read, kept so a repeat lookup needs no rustc run.
+* **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
+* **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
+* **State dir**: memo, journal, stats log, server socket and lock. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
+
+## Quick Start
+
+```sh
+# Where the bytes are and how many are duplicates.
+damasmus measure ~/excsn ~/projects
+
+# Replace duplicates with clones, after looking at what would change.
+damasmus dedup ~/excsn ~/projects --dry-run
+damasmus dedup ~/excsn ~/projects
+
+# Cache rustc for every build.
+export RUSTC_WRAPPER=damasmus
+cargo build
+damasmus cache stats
+```
+
+## Configuring damasmus
+
+Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional. Roots on the command line replace `roots`.
+
+```yaml
+roots: [~/excsn, ~/projects]
+threads: 8
+state_dir: ~/Library/Caches/damasmus
+dedup:
+  min_age_secs: 600
+prune:
+  older_than_days: 14
+cache:
+  store_dir: ~/Library/Caches/damasmus/store
+  budget_gib: 50
+```
+
+Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` and `DAMASMUS_MODE`.
+
+## Measuring Target Dirs
+
+```sh
+damasmus measure ~/excsn ~/projects
+```
+
+The report gives totals, bytes by category (`deps`, `build`, `incremental`, `.fingerprint`, other), the 20 largest target dirs, duplicate groups and the bytes dedup would free per crate. It only reads. Each inode counts once, so Cargo's hard links do not inflate it. Only shareable files whose size another shareable file also has are hashed.
+
+## Deduplicating Artifacts
+
+```sh
+damasmus dedup --dry-run --list
+damasmus dedup
+```
+
+Each group of identical shareable files keeps its first path and every other file becomes a clone of it. A second run finds the clones in the memo and swaps nothing.
+
+### What a Swap Keeps
+
+The clone gets the replaced file's mtime, atime and mode before it is renamed into place. Cargo's freshness checks read output mtimes, so a target dir stays fresh: the next `cargo build` compiles nothing.
+
+### What a Swap Skips
+
+```sh
+damasmus dedup --min-age-secs 1800
+```
+
+* Files written within `min_age_secs` (600 by default), to stay clear of running builds.
+* A file whose length, mtime or inode changed after it was hashed. Both files are checked again before the clone and before the rename.
+* A hard-linked file with a link outside the scanned target dirs, since replacing only some links frees nothing. When every link is known, each one is replaced.
+* Files on another volume than the kept copy.
+
+## Pruning Incremental State
+
+```sh
+damasmus prune --dry-run
+damasmus prune --older-than-days 30
+```
+
+An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
+
+## Caching rustc
+
+```sh
+export RUSTC_WRAPPER=damasmus
+```
+
+Or in `~/.cargo/config.toml`:
+
+```toml
+[build]
+rustc-wrapper = "damasmus"
+```
+
+On a miss rustc runs and its output reaches Cargo as it is written, so pipelining is unchanged. The outputs then go into the store. On a hit the outputs are cloned into place with fresh mtimes and the stored output is replayed.
+
+### What Gets Cached
+
+Library (`lib`, `rlib`) and proc-macro crates built without incremental compilation, which covers every dependency, plus build scripts built without debug info. Binaries, incremental builds, `--print` probes and anything writing outside `--out-dir` pass straight to rustc.
+
+The key covers rustc's `-vV`, the working directory, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count. A library served from another target dir keeps that dir's path in the debug info of code from `OUT_DIR`.
+
+### Reading Cache Stats
+
+```sh
+damasmus cache stats
+damasmus cache stats --reset
+```
+
+Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir.
+
+### Keeping the Store Small
+
+```sh
+damasmus cache gc --budget-gib 20
+```
+
+Least recently used entries go first until the store fits. The server runs the same GC every 10 minutes against `cache.budget_gib`. Stored outputs are clones of the build's files, so a new entry costs little extra disk until one side changes.
+
+## Running the Server
+
+```sh
+damasmus server --status
+damasmus server --stop
+damasmus server --idle-secs 3600
+```
+
+Wrappers start the server when none answers and it exits after 30 idle minutes. It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
+
+The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`.
+
+## Using the Cache in CI and Containers
+
+```sh
+DAMASMUS_MODE=local DAMASMUS_STORE=/cache/damasmus RUSTC_WRAPPER=damasmus cargo build
+```
+
+On a build host with a persistent disk, point the store at a local path. In a container, mount the store directory:
+
+```sh
+docker run -v /excsn/cache/damasmus:/cache/damasmus -e DAMASMUS_MODE=local -e DAMASMUS_STORE=/cache/damasmus ...
+```
+
+```dockerfile
+RUN --mount=type=cache,target=/cache/damasmus DAMASMUS_MODE=local DAMASMUS_STORE=/cache/damasmus cargo build
+```
+
+Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins.
+
+## Error Handling
+
+Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when it cannot run. Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
+
+In wrapper mode damasmus exits with rustc's own exit code. A problem working out a key passes the compile through to rustc and records the reason in the stats log, so the cache never fails a build that rustc would pass.
