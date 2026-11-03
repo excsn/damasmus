@@ -33,9 +33,11 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 * **Memo**: the record of each hashed file's length, mtime, inode and digest in the state dir. A rescan hashes only what changed.
 * **Journal**: an ironwal log of swaps in progress, so an interrupted run's temp files are removed on the next start.
 * **Incremental unit**: one `incremental/<crate>-<hash>` directory.
+* **Session**: one finalized `s-<time>-<random>-<svh>` directory inside an incremental unit, the state rustc reuses on the next compile of that crate. The store keeps the one each incremental compile wrote.
 * **Store**: the content-addressed directory of compile results the cache serves from.
 * **Key**: the BLAKE3 hash that names a compile in the store.
 * **Manifest**: the files and environment variables a compile read, kept so a repeat lookup needs no rustc run.
+* **Remapped path**: a path rustc writes in a different form. DamasMus has the workspace written as `.` and the target dir as `target/<profile>`, so outputs match across checkouts.
 * **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
 * **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
 * **State dir**: memo, journal, stats log, server socket and lock. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
@@ -207,7 +209,9 @@ Hits, misses, failed compiles and pass-throughs by reason, from the stats log in
 damasmus cache gc --budget-gib 20
 ```
 
-Least recently used entries go first until the store fits. The server runs the same GC every 10 minutes against `cache.budget_gib`. Stored outputs are clones of the build's files, so a new entry costs little extra disk until one side changes.
+Least recently used entries go first until the store fits. The server runs the same GC every 10 minutes against `cache.budget_gib`. An entry's size includes its stored session, which is often larger than the crate's outputs: snapfire fsr's store measured 4.2 GiB without sessions and 8.2 GiB with them.
+
+Stored outputs and sessions are clones of the build's files, so a new entry costs little extra disk until one side changes. `du` counts clones in full and overstates what the store costs on disk.
 
 ## Running the Server
 

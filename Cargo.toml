@@ -2,7 +2,7 @@
 name = "damasmus"
 version = "0.1.0"
 edition = "2024"
-description = "Reclaims disk from Rust build output: finds Cargo target dirs, measures them and dedups identical artifacts."
+description = "A rustc cache shared by every project and checkout on the machine, plus a Cargo target dir deduplicator that replaces identical build artifacts with copy-on-write clones."
 rust-version = "1.85"
 include = [
   "/src/**",
