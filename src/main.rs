@@ -50,10 +50,25 @@ enum Command {
     /// Print the running server's counters.
     #[arg(long)]
     status: bool,
-    /// Exit after this many seconds without a request.
+    /// Exit after this many seconds without a request. 0 keeps it running.
     #[arg(long, default_value_t = 1800)]
     idle_secs: u64,
   },
+  /// Make this binary Cargo's rustc-wrapper in the user's Cargo config.
+  Install {
+    /// Also run the cache server under the user's supervisor (launchd or systemd --user),
+    /// started at login and restarted when it exits.
+    #[arg(long)]
+    server: bool,
+    /// Replace a rustc-wrapper that is already set. Uninstall puts it back.
+    #[arg(long)]
+    replace: bool,
+    /// Print the wrapper setting, the service and whether a server answers, and change nothing.
+    #[arg(long)]
+    status: bool,
+  },
+  /// Undo install: restore the previous rustc-wrapper and remove the supervised server.
+  Uninstall,
   /// Remove incremental compilation state of crates not rebuilt recently.
   Prune {
     roots: Vec<PathBuf>,
@@ -90,6 +105,44 @@ fn roots(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
     ));
   }
   Ok(roots)
+}
+
+fn print_install_status(cargo_config: &std::path::Path, state_dir: &std::path::Path) {
+  println!("cargo config:  {}", cargo_config.display());
+  match damasmus::install::current_wrapper(cargo_config) {
+    Ok(Some(wrapper)) => println!("rustc-wrapper: {wrapper}"),
+    Ok(None) => println!("rustc-wrapper: not set"),
+    Err(e) => println!("rustc-wrapper: unreadable: {e}"),
+  }
+  if let Some(previous) = damasmus::install::previous_wrapper(state_dir) {
+    println!("replaced:      {previous} (uninstall puts it back)");
+  }
+  if let Some(env) = std::env::var_os("RUSTC_WRAPPER").filter(|v| !v.is_empty()) {
+    println!("RUSTC_WRAPPER: {} (set in this shell, overrides the config)", env.to_string_lossy());
+  }
+  for line in damasmus::service::status_lines() {
+    println!("{line}");
+  }
+  use damasmus::cache::client::Client;
+  use damasmus::cache::protocol::{Request, Response};
+  match Client::connect(state_dir).and_then(|c| c.request(&Request::Stats)) {
+    Ok(Response::Stats(s)) => println!("server:        answering, pid {} up {} s", s.pid, s.uptime_secs),
+    _ => println!("server:        not running"),
+  }
+}
+
+/// Asks a running server to stop and waits up to 2 s for its socket to go.
+fn stop_server(state_dir: &std::path::Path) {
+  use damasmus::cache::client::Client;
+  use damasmus::cache::protocol::Request;
+  if let Ok(client) = Client::connect(state_dir) {
+    let _ = client.request(&Request::Stop);
+    let socket = damasmus::cache::protocol::socket_path(state_dir);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while socket.exists() && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  }
 }
 
 fn print_errors(errors: &[damasmus::measure::ScanError]) {
@@ -228,6 +281,62 @@ async fn run(cli: Cli) -> Result<(), String> {
           let (removed, bytes) = store.gc(budget).map_err(|e| e.to_string())?;
           println!("Removed {removed} entries, {}", human(bytes));
         }
+      }
+    }
+    Command::Install { server, replace, status } => {
+      let state_dir = config.state_dir();
+      let cargo_config = damasmus::install::cargo_config_path(&damasmus::install::cargo_home());
+      if status {
+        print_install_status(&cargo_config, &state_dir);
+        return Ok(());
+      }
+      let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot find this binary: {e}"))?;
+      let exe_text = exe.to_string_lossy().into_owned();
+      match damasmus::install::set_wrapper(&cargo_config, &exe_text, &state_dir, replace).map_err(|e| e.to_string())? {
+        damasmus::install::Set::Changed { previous: Some(previous) } => {
+          println!("rustc-wrapper = \"{exe_text}\" in {} (was {previous})", cargo_config.display())
+        }
+        damasmus::install::Set::Changed { previous: None } => {
+          println!("rustc-wrapper = \"{exe_text}\" in {}", cargo_config.display())
+        }
+        damasmus::install::Set::Unchanged => {
+          println!("rustc-wrapper already points at {exe_text} in {}", cargo_config.display())
+        }
+      }
+      if let Some(env) = std::env::var_os("RUSTC_WRAPPER").filter(|v| !v.is_empty()) {
+        println!("note: RUSTC_WRAPPER={} is set in this shell and overrides the config", env.to_string_lossy());
+      }
+      if server {
+        stop_server(&state_dir);
+        match damasmus::service::register(&exe) {
+          Ok(what) => println!("server: {what}"),
+          Err(e) => {
+            println!("server: not registered: {e}");
+            println!("  start it yourself: {}", damasmus::service::start_hint());
+            println!("  builds still work: the wrapper starts a server on demand");
+          }
+        }
+      }
+    }
+    Command::Uninstall => {
+      let state_dir = config.state_dir();
+      match damasmus::service::unregister() {
+        Ok(true) => println!("server: service removed"),
+        Ok(false) => {}
+        Err(e) => println!("server: {e}"),
+      }
+      let cargo_config = damasmus::install::cargo_config_path(&damasmus::install::cargo_home());
+      match damasmus::install::unset_wrapper(&cargo_config, &state_dir).map_err(|e| e.to_string())? {
+        damasmus::install::Unset::Restored(previous) => {
+          println!("rustc-wrapper = \"{previous}\" in {} again", cargo_config.display())
+        }
+        damasmus::install::Unset::Removed => println!("rustc-wrapper removed from {}", cargo_config.display()),
+        damasmus::install::Unset::NotOurs(Some(other)) => {
+          println!("rustc-wrapper is {other}, not damasmus; left as it is")
+        }
+        damasmus::install::Unset::NotOurs(None) => println!("no rustc-wrapper in {}", cargo_config.display()),
       }
     }
     Command::Prune {

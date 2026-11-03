@@ -24,16 +24,14 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 
 ```sh
 cargo install damasmus
+damasmus install --server
 ```
 
-Then make it Cargo's wrapper for every build in `~/.cargo/config.toml`:
+`damasmus install` makes it Cargo's `rustc-wrapper` in `~/.cargo/config.toml`. `--server` runs the cache server under launchd or `systemd --user`. Without it the first build starts a server on its own. `--replace` swaps out a wrapper that is already set, such as sccache. `damasmus uninstall` puts it back.
 
-```toml
-[build]
-rustc-wrapper = "damasmus"
-```
+From a checkout, `scripts/install.py --server` builds it, installs it to `~/.local/bin` and runs the same install.
 
-The first build starts the cache server on its own. Runs on macOS (APFS) and Linux (Btrfs, XFS).
+Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 ## What it does
 
@@ -51,7 +49,9 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 | See where the disk under your target dirs goes | `damasmus measure` |
 | Free the space duplicate artifacts take | `damasmus dedup` |
 | Free incremental state of crates you no longer build | `damasmus prune` |
-| Stop recompiling the same dependencies in every project | `RUSTC_WRAPPER=damasmus` |
+| Stop recompiling the same dependencies in every project | `damasmus install` |
+| Keep the cache server running from login | `damasmus install --server` |
+| Go back to the wrapper you had before | `damasmus uninstall` |
 | Use the cache in CI or a container without a server | `DAMASMUS_MODE=local` |
 | See hits and misses | `damasmus cache stats` |
 | Keep the store under a size | `damasmus cache gc` or the server's own GC |

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 /// The first arguments that mean a damasmus command rather than a compiler.
-const COMMANDS: &[&str] = &["measure", "dedup", "prune", "cache", "server", "help"];
+const COMMANDS: &[&str] = &["measure", "dedup", "prune", "cache", "server", "install", "uninstall", "help"];
 
 /// Whether `damasmus` was started by Cargo as `RUSTC_WRAPPER`. Cargo passes the compiler as
 /// the first argument: `rustc` from `PATH` or the path in `RUSTC`, whatever its name.

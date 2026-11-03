@@ -12,6 +12,9 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [What a Swap Keeps](#what-a-swap-keeps)
   * [What a Swap Skips](#what-a-swap-skips)
 * [Pruning Incremental State](#pruning-incremental-state)
+* [Installing the Wrapper](#installing-the-wrapper)
+  * [Running the Server at Login](#running-the-server-at-login)
+  * [Checking and Undoing an Install](#checking-and-undoing-an-install)
 * [Caching rustc](#caching-rustc)
   * [What Gets Cached](#what-gets-cached)
   * [Reading Cache Stats](#reading-cache-stats)
@@ -112,18 +115,55 @@ damasmus prune --older-than-days 30
 
 An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
 
+## Installing the Wrapper
+
+```sh
+damasmus install
+damasmus install --replace
+```
+
+`install` sets `build.rustc-wrapper` in `$CARGO_HOME/config.toml` (`~/.cargo/config.toml` by default) to the full path of the running binary and leaves the rest of the file as written. When another wrapper is set it stops and names it. `--replace` replaces it and records it in the state dir for `uninstall`.
+
+From a checkout, the script builds the release binary, copies it to `~/.local/bin/damasmus` and runs `damasmus install` with the same flags:
+
+```sh
+scripts/install.py --replace --server
+scripts/install.py --debug --no-build
+```
+
+A `RUSTC_WRAPPER` set in the shell overrides the config file. `install` says so when it finds one.
+
+### Running the Server at Login
+
+```sh
+damasmus install --server
+```
+
+`--server` stops any running server, then registers `damasmus server --idle-secs 0` with the user's supervisor so it starts at login and restarts when it exits:
+
+| Platform | Service | Log |
+|---|---|---|
+| macOS | LaunchAgent `~/Library/LaunchAgents/com.damasmus.server.plist` | `~/Library/Logs/damasmus.log` |
+| Linux | `systemd --user` unit `~/.config/systemd/user/damasmus.service` | `~/.local/state/damasmus/damasmus.log` |
+
+`DAMASMUS_STATE_DIR`, `DAMASMUS_STORE`, `DAMASMUS_CONFIG` and `DAMASMUS_LOG_CONFIG` set when `install` runs are written into the service. When the supervisor refuses, `install` prints the command to start it by hand and still succeeds, since the wrapper starts a server on demand. A Linux user unit stops at logout unless `loginctl enable-linger` is on.
+
+### Checking and Undoing an Install
+
+```sh
+damasmus install --status
+damasmus uninstall
+```
+
+`--status` prints the config file, the wrapper it sets, the wrapper it replaced, the service and whether a server answers. `uninstall` removes the service, then restores the replaced wrapper or removes the key. A wrapper that is not damasmus is left alone. `scripts/install.py --uninstall` also removes `~/.local/bin/damasmus`.
+
 ## Caching rustc
 
 ```sh
-export RUSTC_WRAPPER=damasmus
+damasmus install
 ```
 
-Or in `~/.cargo/config.toml`:
-
-```toml
-[build]
-rustc-wrapper = "damasmus"
-```
+Or for one shell, `export RUSTC_WRAPPER=damasmus`.
 
 On a miss rustc runs and its output reaches Cargo as it is written, so pipelining is unchanged. The outputs then go into the store. On a hit the outputs are cloned into place with fresh mtimes and the stored output is replayed.
 
@@ -162,7 +202,7 @@ damasmus server --stop
 damasmus server --idle-secs 3600
 ```
 
-Wrappers start the server when none answers and it exits after 30 idle minutes. It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
+Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
 
 The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`.
 

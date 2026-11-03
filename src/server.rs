@@ -150,7 +150,7 @@ async fn connection(shared: Arc<Shared>, stream: UnixStream) {
   }
 }
 
-/// Runs the server until it is stopped or sits idle for `idle`. Returns at once when
+/// Runs the server until it is stopped or sits idle for `idle`, never when `idle` is zero. Returns at once when
 /// another server already serves this state dir.
 pub async fn serve(options: ServerOptions) -> io::Result<()> {
   let Some(_lock) = take_lock(&options.state_dir)? else {
@@ -202,6 +202,12 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
   tracing::info!(socket = %socket.display(), "damasmus server listening");
   loop {
     let idle_left = options.idle.saturating_sub(shared.last_request.lock().elapsed());
+    let idle_wait = async {
+      if options.idle.is_zero() {
+        std::future::pending::<()>().await;
+      }
+      tokio::time::sleep(idle_left.max(Duration::from_millis(10))).await;
+    };
     tokio::select! {
       accepted = listener.accept() => {
         if let Ok((stream, _)) = accepted {
@@ -209,7 +215,7 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
         }
       }
       _ = shared.stop.notified() => break,
-      _ = tokio::time::sleep(idle_left.max(Duration::from_millis(10))) => {
+      _ = idle_wait => {
         if shared.last_request.lock().elapsed() >= options.idle {
           tracing::info!("idle, exiting");
           break;

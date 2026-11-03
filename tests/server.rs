@@ -165,3 +165,28 @@ fn stop_ends_the_server_and_removes_its_socket() {
   assert!(!f.state.join("server.sock").exists());
   assert!(status(&f).is_none());
 }
+
+#[test]
+fn idle_secs_zero_keeps_the_server_running() {
+  let f = fixture_at(None);
+  let mut child = Command::new(DAMASMUS)
+    .args(["server", "--idle-secs", "0"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .spawn()
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while status(&f).is_none() && Instant::now() < deadline {
+    if child.try_wait().unwrap().is_some() {
+      break;
+    }
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  std::thread::sleep(Duration::from_millis(1500));
+  let exited = child.try_wait().unwrap();
+  if exited.is_none() {
+    let _ = damasmus(&f, &["server", "--stop"]);
+    let _ = child.wait();
+  }
+  assert!(exited.is_none(), "the server exited with --idle-secs 0: {exited:?}");
+}
