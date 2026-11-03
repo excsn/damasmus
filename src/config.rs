@@ -47,6 +47,11 @@ pub struct PruneConfig {
 pub struct CacheConfig {
   pub store_dir: Option<String>,
   pub budget_gib: u64,
+  /// Environment variables every key includes, for proc-macros and build tools that read
+  /// variables rustc does not record, such as sqlx's `DATABASE_URL`.
+  pub key_env: Vec<String>,
+  /// Files or directories every key includes by content, relative to the working directory.
+  pub key_paths: Vec<String>,
 }
 
 impl Default for DedupConfig {
@@ -66,6 +71,8 @@ impl Default for CacheConfig {
     Self {
       store_dir: None,
       budget_gib: 50,
+      key_env: Vec::new(),
+      key_paths: Vec::new(),
     }
   }
 }

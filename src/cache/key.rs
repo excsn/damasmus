@@ -173,6 +173,69 @@ fn linker_identity(raw: &[OsString]) -> Vec<u8> {
   .into_bytes()
 }
 
+/// Inputs the user declares that rustc does not record: environment variables and paths.
+#[derive(Debug, Clone, Default)]
+pub struct Declared {
+  pub env: Vec<String>,
+  pub paths: Vec<String>,
+}
+
+impl Declared {
+  /// `cache.key_env` and `cache.key_paths` from the config, plus the comma-separated
+  /// `DAMASMUS_KEY_ENV` and the `PATH`-style `DAMASMUS_KEY_PATHS`.
+  pub fn from_config(cache: &crate::config::CacheConfig) -> Self {
+    let mut env = cache.key_env.clone();
+    if let Ok(list) = std::env::var("DAMASMUS_KEY_ENV") {
+      env.extend(list.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string));
+    }
+    let mut paths = cache.key_paths.clone();
+    if let Some(list) = std::env::var_os("DAMASMUS_KEY_PATHS") {
+      paths.extend(std::env::split_paths(&list).map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()));
+    }
+    env.sort();
+    env.dedup();
+    paths.sort();
+    paths.dedup();
+    Self { env, paths }
+  }
+}
+
+/// A digest of a file, or of every file under a directory by relative path and content, or
+/// of the fact that nothing is there.
+fn path_digest(path: &Path, digests: &dyn Digests) -> io::Result<Digest> {
+  let mut hasher = blake3::Hasher::new();
+  let meta = match std::fs::metadata(path) {
+    Ok(meta) => meta,
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      field(&mut hasher, b"missing");
+      return Ok(*hasher.finalize().as_bytes());
+    }
+    Err(e) => return Err(e),
+  };
+  if meta.is_dir() {
+    let mut files = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+      for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+          pending.push(entry.path());
+        } else {
+          files.push(entry.path());
+        }
+      }
+    }
+    files.sort();
+    for (file, digest) in files.iter().zip(digests.digest_many(&files)) {
+      field(&mut hasher, file.strip_prefix(path).unwrap_or(file).as_os_str().as_bytes());
+      field(&mut hasher, &digest?);
+    }
+  } else {
+    field(&mut hasher, &digests.digest(path)?);
+  }
+  Ok(*hasher.finalize().as_bytes())
+}
+
 /// A key's hash under construction, with one readable line per input for explaining misses.
 #[derive(Clone)]
 pub struct Base {
@@ -204,6 +267,7 @@ pub fn base(
   inv: &Invocation,
   cwd: &Path,
   roots: &Roots,
+  declared: &Declared,
   digests: &dyn Digests,
 ) -> io::Result<Base> {
   let norm = |bytes: &[u8]| roots.to_token(bytes);
@@ -299,6 +363,27 @@ pub fn base(
       None => return Err(io::Error::other(format!("static library {lib} not found"))),
     }
   }
+
+  field(&mut hasher, b"declared");
+  for name in &declared.env {
+    field(&mut hasher, name.as_bytes());
+    match std::env::var_os(name) {
+      Some(value) => {
+        field(&mut hasher, value.as_bytes());
+        inputs.push(format!("declared-env {name}={}", text(value.as_bytes())));
+      }
+      None => {
+        field(&mut hasher, b"\0unset");
+        inputs.push(format!("declared-env {name} unset"));
+      }
+    }
+  }
+  for path in &declared.paths {
+    let digest = path_digest(&cwd.join(path), digests)?;
+    field(&mut hasher, &roots.to_token(path.as_bytes()));
+    field(&mut hasher, &digest);
+    inputs.push(format!("declared-path {} {}", text(&roots.to_token(path.as_bytes())), short(&digest)));
+  }
   Ok(Base { hasher, inputs })
 }
 
@@ -386,7 +471,7 @@ mod tests {
     let raw: Vec<OsString> = args.split_whitespace().map(OsString::from).collect();
     let inv = Invocation::parse(&raw);
     let roots = Roots { out_dir: inv.out_dir.clone().unwrap_or_default(), workspace: None };
-    let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &roots, &Fixed).unwrap();
+    let base = base(b"rustc 1.0", &raw, &inv, Path::new(cwd), &roots, &Declared::default(), &Fixed).unwrap();
     finish(&base, Path::new(cwd), &roots, &DepInfo::default(), &Fixed).unwrap().0
   }
 

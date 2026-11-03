@@ -40,6 +40,7 @@ fn exec(program: &OsString, args: &[OsString]) -> i32 {
 pub struct Context {
   pub state_dir: PathBuf,
   pub store: Store,
+  pub declared: key::Declared,
 }
 
 impl Context {
@@ -49,6 +50,7 @@ impl Context {
     Ok(Self {
       state_dir: config.state_dir(),
       store: Store::new(config.store_dir()),
+      declared: key::Declared::from_config(&config.cache),
     })
   }
 }
@@ -226,7 +228,7 @@ fn prepare(
   digests: &dyn Digests,
 ) -> io::Result<(key::Base, crate::measure::Digest)> {
   let version = key::rustc_version(rustc, &ctx.state_dir)?;
-  let base = key::base(&version, args, inv, cwd, roots, digests)?;
+  let base = key::base(&version, args, inv, cwd, roots, &ctx.declared, digests)?;
   let manifest = key::manifest_key(&base);
   Ok((base, manifest))
 }

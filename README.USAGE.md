@@ -74,9 +74,11 @@ prune:
 cache:
   store_dir: ~/Library/Caches/damasmus/store
   budget_gib: 50
+  key_env: [DATABASE_URL, SQLX_OFFLINE]
+  key_paths: [.sqlx]
 ```
 
-Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` and `DAMASMUS_MODE`.
+Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` and `DAMASMUS_MODE`. `DAMASMUS_KEY_ENV` (comma-separated) and `DAMASMUS_KEY_PATHS` (separated like `PATH`) add to `key_env` and `key_paths`.
 
 ## Measuring Target Dirs
 
@@ -178,6 +180,12 @@ Library (`lib`, `rlib`) and proc-macro crates, incremental or not, plus build sc
 A hit on an incremental compile also restores the incremental session the stored compile wrote, in place of that crate's `incremental/` dir. The next edit reuses its type checking but redoes code generation, so it is slower than usual once.
 
 The key covers rustc's `-vV`, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count.
+
+A proc-macro or build tool can read files and environment variables rustc never records, so a change to them would not change the key. `sqlx::query!` reads `DATABASE_URL` and the `.sqlx` directory, for example. Name them in `cache.key_env` and `cache.key_paths` and every key includes their values and contents; a path that is a directory counts every file under it. A crate that changes with them then misses instead of being served from an older schema.
+
+```sh
+DAMASMUS_KEY_ENV=DATABASE_URL,SQLX_OFFLINE DAMASMUS_KEY_PATHS=.sqlx cargo build
+```
 
 ### Sharing Across Checkouts
 

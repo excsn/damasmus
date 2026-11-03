@@ -58,7 +58,12 @@ fn cargo_incremental(f: &Fixture, project: &str, args: &[&str]) -> Output {
 }
 
 fn cargo_with(f: &Fixture, project: &str, args: &[&str], incremental: bool) -> Output {
+  cargo_env(f, project, args, incremental, &[])
+}
+
+fn cargo_env(f: &Fixture, project: &str, args: &[&str], incremental: bool, env: &[(&str, &str)]) -> Output {
   Command::new("cargo")
+    .envs(env.iter().copied())
     .args(args)
     .arg("--offline")
     .current_dir(f.root.join(project))
@@ -632,4 +637,36 @@ fn the_store_counts_only_the_bytes_no_target_dir_shares() {
   fs::remove_dir_all(f.root.join("p1/target")).unwrap();
   let alone = unshared_bytes(&f);
   assert!(alone >= rlib_len, "with p1's target dir gone the store holds the rlib alone: {alone} unshared, rlib {rlib_len}");
+}
+
+#[test]
+fn a_declared_environment_variable_is_part_of_the_key() {
+  let f = fixture();
+  let declared = [("DAMASMUS_KEY_ENV", "MY_SCHEMA"), ("MY_SCHEMA", "a")];
+  ok(cargo_env(&f, "p1", &["build"], false, &declared));
+  ok(cargo_env(&f, "p2", &["build"], false, &declared));
+  assert_eq!(stats(&f).0, 1, "the same value hits");
+
+  fs::remove_dir_all(f.root.join("p2/target")).unwrap();
+  ok(cargo_env(&f, "p2", &["build"], false, &[("DAMASMUS_KEY_ENV", "MY_SCHEMA"), ("MY_SCHEMA", "b")]));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 2), "a changed value misses");
+}
+
+#[test]
+fn a_declared_path_is_part_of_the_key() {
+  let f = fixture();
+  let schema = f.root.join("schema.sql");
+  write(&schema, "create table a (x int);");
+  let paths = schema.to_string_lossy().into_owned();
+  let declared = [("DAMASMUS_KEY_PATHS", paths.as_str())];
+  ok(cargo_env(&f, "p1", &["build"], false, &declared));
+  ok(cargo_env(&f, "p2", &["build"], false, &declared));
+  assert_eq!(stats(&f).0, 1, "the same contents hit");
+
+  write(&schema, "create table a (x int, y int);");
+  fs::remove_dir_all(f.root.join("p2/target")).unwrap();
+  ok(cargo_env(&f, "p2", &["build"], false, &declared));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 2), "changed contents miss");
 }
