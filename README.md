@@ -1,6 +1,24 @@
-# DamasMus
+# DamasMus - High Performance, Rust Native, Deduplicating Build Cache
 
-DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. Start with [What it does](#what-it-does), then [Commands](#commands), [Results](#results) and [Limits](#limits).
+`damasmus` is a rustc cache and Cargo target dir deduplicator written in Rust. It caches library, proc-macro, build-script and incremental compiles in one store that every project on the machine shares. It also replaces duplicate build artifacts with copy-on-write clones.
+
+**A second target dir builds in 5.58 s with DamasMus, against 8.56 s with no wrapper and 9.37 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all.
+
+**Dedup freed 5.8 GiB across 29 target dirs on a working machine** without Cargo rebuilding anything afterwards.
+
+## Performance Highlights
+
+Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Build | No wrapper | sccache | DamasMus |
+|---|---|---|---|
+| damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
+| damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
+| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
+| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
+| Edit a workspace crate after a hit | 1.80 s | 1.85 s | 2.63 s |
+| Edit it again | 1.02 s | 0.98 s | 0.89 s |
+| Revert the edit | 0.94 s | 0.90 s | **0.58 s** |
 
 ## Install
 
@@ -31,20 +49,6 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 | See hits and misses | `damasmus cache stats` |
 | Keep the store under a size | `damasmus cache gc` or the server's own GC |
 | Check or stop the cache server | `damasmus server --status`, `damasmus server --stop` |
-
-## Results
-
-Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
-
-| Build | No wrapper | sccache | DamasMus |
-|---|---|---|---|
-| damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
-| damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
-| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
-| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
-| Edit a workspace crate after a hit | 1.80 s | 1.85 s | 2.63 s |
-| Edit it again | 1.02 s | 0.98 s | 0.89 s |
-| Revert the edit | 0.94 s | 0.90 s | **0.58 s** |
 
 ## Compared with sccache
 

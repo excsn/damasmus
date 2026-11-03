@@ -2,16 +2,6 @@
 
 Build times with no wrapper, sccache and DamasMus, plus what dedup frees.
 
-## Contents
-
-* [Setup](#setup)
-* [Fresh Builds](#fresh-builds)
-* [Edits and Reverts](#edits-and-reverts)
-* [Cache Counts](#cache-counts)
-* [Store Size](#store-size)
-* [Dedup](#dedup)
-* [Running It Yourself](#running-it-yourself)
-
 ## Setup
 
 | | |
