@@ -585,6 +585,14 @@ fn two_builds_at_once_compile_a_shared_crate_once() {
   assert_eq!(calls.lines().count(), 1, "rustc compiled shared {} times", calls.lines().count());
   let (hits, misses, _) = stats(&f);
   assert_eq!((hits, misses), (1, 1));
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "stats"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  let text = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(text.contains("Hits after waiting: 1"), "{text}");
   assert_eq!(run_bin(&f, "p1"), "hello");
   assert_eq!(run_bin(&f, "p2"), "hello");
 }

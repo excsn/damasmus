@@ -45,6 +45,8 @@ pub struct Totals {
   pub failed: u64,
   pub hit_millis: u128,
   pub miss_millis: u128,
+  /// Hits served after waiting for another process compiling the same crate.
+  pub hits_after_waiting: u64,
   pub reasons: BTreeMap<String, u64>,
 }
 
@@ -65,6 +67,9 @@ pub fn totals(state_dir: &Path) -> io::Result<Totals> {
       "H" => {
         t.hits += 1;
         t.hit_millis += millis;
+        if detail.trim() == "after waiting" {
+          t.hits_after_waiting += 1;
+        }
       }
       "M" => {
         t.misses += 1;

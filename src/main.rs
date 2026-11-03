@@ -265,6 +265,9 @@ async fn run(cli: Cli) -> Result<(), String> {
           println!("Store: {}", store.root().display());
           println!("Entries: {} ({})", entries.len(), human(bytes));
           println!("Hits: {}", t.hits);
+          if t.hits_after_waiting > 0 {
+            println!("Hits after waiting: {}", t.hits_after_waiting);
+          }
           println!("Misses: {}", t.misses);
           println!("Failed compiles: {}", t.failed);
           println!("Passed through: {}", t.passed_through);
