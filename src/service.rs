@@ -199,13 +199,7 @@ pub fn status_lines() -> Vec<String> {
   let mut lines = vec![format!("service:       {}", path.display())];
   if cfg!(target_os = "macos") {
     match run("launchctl", &["print", &format!("{}/{LABEL}", gui_domain())]) {
-      Ok(text) => lines.extend(
-        text
-          .lines()
-          .map(str::trim)
-          .filter(|l| l.starts_with("state =") || l.starts_with("pid =") || l.starts_with("last exit code ="))
-          .map(|l| format!("  {l}")),
-      ),
+      Ok(text) => lines.extend(launchctl_summary(&text)),
       Err(_) => lines.push("  not loaded".to_string()),
     }
   } else {
@@ -213,6 +207,18 @@ pub fn status_lines() -> Vec<String> {
     lines.push(format!("  state = {}", state.trim()));
   }
   lines
+}
+
+/// The service's own state, pid and last exit code from `launchctl print`. Nested blocks such
+/// as endpoints have their own `state =` lines, indented one tab further.
+fn launchctl_summary(text: &str) -> Vec<String> {
+  text
+    .lines()
+    .filter_map(|l| l.strip_prefix('\t'))
+    .filter(|l| !l.starts_with('\t'))
+    .filter(|l| l.starts_with("state =") || l.starts_with("pid =") || l.starts_with("last exit code ="))
+    .map(|l| format!("  {l}"))
+    .collect()
 }
 
 /// How to start the service by hand when [`register`] could not.
@@ -235,6 +241,15 @@ mod tests {
     assert!(plist.contains("<string>/u/bin/damasmus</string>\n      <string>server</string>\n      <string>--idle-secs</string>\n      <string>0</string>"));
     assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
     assert!(plist.contains("<key>DAMASMUS_STORE</key><string>/s &amp; t</string>"));
+  }
+
+  #[test]
+  fn the_launchctl_summary_keeps_the_service_fields_only() {
+    let text = "gui/501/com.damasmus.server = {\n\tactive count = 1\n\tstate = running\n\tpid = 63585\n\tendpoints = {\n\t\t\"x\" = {\n\t\tstate = active\n\t\t}\n\t}\n\tlast exit code = (never exited)\n}\n";
+    assert_eq!(
+      launchctl_summary(text),
+      vec!["  state = running", "  pid = 63585", "  last exit code = (never exited)"]
+    );
   }
 
   #[test]
