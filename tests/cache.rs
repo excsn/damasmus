@@ -372,3 +372,43 @@ fn an_edit_after_an_incremental_hit_compiles_against_the_older_incremental_state
   ok(cargo_incremental(&f, "p2", &["build"]));
   assert_eq!(run_bin(&f, "p2"), "c");
 }
+
+/// Finalized incremental session dirs of `crate_name` in a project's dev target dir.
+fn sessions(f: &Fixture, project: &str, crate_name: &str) -> Vec<PathBuf> {
+  let root = f.root.join(format!("{project}/target/debug/incremental"));
+  let Ok(dirs) = fs::read_dir(&root) else { return Vec::new() };
+  let mut out = Vec::new();
+  for dir in dirs.flatten() {
+    if !dir.file_name().to_string_lossy().starts_with(&format!("{crate_name}-")) {
+      continue;
+    }
+    for session in fs::read_dir(dir.path()).unwrap().flatten() {
+      let name = session.file_name().to_string_lossy().into_owned();
+      if name.starts_with("s-") && !name.ends_with("-working") && session.path().is_dir() {
+        out.push(session.path());
+      }
+    }
+  }
+  out
+}
+
+#[test]
+fn an_incremental_hit_restores_the_crate_incremental_state() {
+  let f = fixture();
+  ok(cargo_incremental(&f, "p1", &["build"]));
+  ok(cargo_incremental(&f, "p2", &["build"]));
+  assert_eq!(stats(&f).0, 1, "shared hits for p2");
+
+  let restored = sessions(&f, "p2", "shared");
+  assert_eq!(restored.len(), 1, "one session for shared in p2: {restored:?}");
+  assert!(restored[0].join("dep-graph.bin").is_file(), "{:?}", restored[0]);
+  let original = sessions(&f, "p1", "shared");
+  assert_eq!(
+    restored[0].file_name(),
+    original.iter().find_map(|s| s.file_name()),
+    "the session p1's compile wrote"
+  );
+
+  let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}

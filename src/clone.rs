@@ -58,3 +58,18 @@ pub fn clone_unsupported(error: &io::Error) -> bool {
   error.kind() == io::ErrorKind::Unsupported
     || matches!(error.raw_os_error(), Some(code) if code == libc::ENOTSUP || code == libc::EXDEV || code == libc::EOPNOTSUPP || code == libc::EINVAL)
 }
+
+/// Clones every file under `src` into `dst`, creating directories as needed. `dst` must not exist.
+pub fn clone_tree(src: &Path, dst: &Path) -> io::Result<()> {
+  std::fs::create_dir(dst)?;
+  for entry in std::fs::read_dir(src)? {
+    let entry = entry?;
+    let to = dst.join(entry.file_name());
+    if entry.file_type()?.is_dir() {
+      clone_tree(&entry.path(), &to)?;
+    } else {
+      clone_or_copy(&entry.path(), &to)?;
+    }
+  }
+  Ok(())
+}

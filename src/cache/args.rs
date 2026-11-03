@@ -99,6 +99,8 @@ pub struct Invocation {
   pub emit: Vec<String>,
   pub out_dir: Option<PathBuf>,
   pub extra_filename: String,
+  /// `-C incremental=<dir>`.
+  pub incremental: Option<PathBuf>,
   pub inputs: Vec<PathBuf>,
   pub prints: bool,
   pub output_file: bool,
@@ -134,6 +136,8 @@ impl Invocation {
         Some("-C") | Some("--codegen") => {
           if let Some(extra) = value.strip_prefix("extra-filename=") {
             inv.extra_filename = extra.to_string();
+          } else if let Some(dir) = value.strip_prefix("incremental=") {
+            inv.incremental = Some(PathBuf::from(dir));
           } else if let Some(level) = value.strip_prefix("debuginfo=") {
             inv.debuginfo = !matches!(level, "0" | "none");
           }
@@ -275,6 +279,7 @@ mod tests {
       "--crate-name s src/lib.rs --crate-type lib --emit=dep-info,link --out-dir /t -C incremental=/t/inc",
     ));
     assert_eq!(inc.uncacheable(), None);
+    assert_eq!(inc.incremental, Some(PathBuf::from("/t/inc")));
 
     let script = Invocation::parse(&args(
       "--crate-name build_script_build build.rs --crate-type bin --emit=dep-info,link -C debuginfo=0 -C extra-filename=-9 --out-dir /t/build/x-9",

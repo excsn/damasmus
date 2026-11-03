@@ -92,7 +92,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .map(|(files, env)| key::from_manifest(files, env))
   {
     if let Ok(key) = key::finish(&base, &cwd, &out_dir, &dep_info, digests.as_ref()) {
-      if serve(&ctx, &key, &out_dir, &names) {
+      if serve(&ctx, &key, &out_dir, &names, inv.incremental.as_deref()) {
         stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
         super::client::notify(&ctx, &key, true);
         return 0;
@@ -100,6 +100,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
   }
 
+  let snapshot = inv
+    .incremental
+    .as_deref()
+    .map(|root| super::incremental::Snapshot::take(root, &crate_name));
   let compile_started = std::time::SystemTime::now();
   let (code, stdout, stderr) = match compile(rustc, rustc_args) {
     Ok(result) => result,
@@ -114,7 +118,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
     return code;
   }
 
-  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &out_dir, &names, &stdout, &stderr, compile_started, digests.as_ref()) {
+  let session = snapshot.and_then(|s| s.new_session());
+  let compiled = Compiled {
+    stdout: &stdout,
+    stderr: &stderr,
+    started: compile_started,
+    session: session.as_ref(),
+  };
+  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &out_dir, &names, &compiled, digests.as_ref()) {
     Ok(Some(key)) => {
       super::client::notify(&ctx, &key, false);
       String::new()
@@ -124,6 +135,15 @@ pub fn run(args: Vec<OsString>) -> i32 {
   };
   stats::record(&ctx.state_dir, Event::Miss, &crate_name, millis, &detail);
   0
+}
+
+/// What one rustc run left behind.
+struct Compiled<'a> {
+  stdout: &'a [u8],
+  stderr: &'a [u8],
+  started: std::time::SystemTime,
+  /// The incremental session the compile finalized, when it was incremental.
+  session: Option<&'a super::incremental::Session>,
 }
 
 /// Keys a finished compile by the dep-info it wrote and stores it with its manifest. `None`
@@ -138,34 +158,36 @@ fn store_compile(
   manifest: &crate::measure::Digest,
   out_dir: &Path,
   names: &[String],
-  stdout: &[u8],
-  stderr: &[u8],
-  compile_started: std::time::SystemTime,
+  compiled: &Compiled,
   digests: &dyn Digests,
 ) -> io::Result<Option<crate::measure::Digest>> {
   let dep_info = key::parse_dep_info(&std::fs::read_to_string(out_dir.join(format!("{}.d", inv.stem())))?);
   for file in &dep_info.files {
     let modified = std::fs::metadata(cwd.join(file))?.modified()?;
-    if modified > compile_started {
+    if modified > compiled.started {
       return Ok(None);
     }
   }
   let key = key::finish(base, cwd, out_dir, &dep_info, digests)?;
-  ctx.store.put(&key, out_dir, names, stdout, stderr)?;
+  ctx.store.put(&key, out_dir, names, compiled.stdout, compiled.stderr, compiled.session)?;
   let env: Vec<String> = dep_info.env.keys().cloned().collect();
   ctx.store.put_manifest(manifest, out_dir, &dep_info.files, &env)?;
   Ok(Some(key))
 }
 
-/// Restores an entry's outputs and replays its output. False when there is no entry or it
-/// could not be restored, in which case the caller compiles.
-fn serve(ctx: &Context, key: &crate::measure::Digest, out_dir: &Path, names: &[String]) -> bool {
+/// Restores an entry's outputs and its incremental session, then replays its output. False
+/// when there is no entry or its outputs could not be restored, in which case the caller
+/// compiles. A session that cannot be restored only costs the next edit its reuse.
+fn serve(ctx: &Context, key: &crate::measure::Digest, out_dir: &Path, names: &[String], incremental: Option<&Path>) -> bool {
   let Some(entry) = ctx.store.get(key, names) else { return false };
   let replayed = entry
     .restore(out_dir, names)
     .and_then(|()| Ok((entry.stdout(out_dir)?, entry.stderr(out_dir)?)));
   match replayed {
     Ok((stdout, stderr)) => {
+      if let Some(root) = incremental {
+        let _ = entry.restore_incremental(root);
+      }
       let _ = io::stdout().write_all(&stdout);
       let _ = io::stderr().write_all(&stderr);
       true

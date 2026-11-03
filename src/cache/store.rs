@@ -1,3 +1,4 @@
+use super::incremental::Session;
 use crate::clone;
 use crate::measure::Digest;
 
@@ -98,9 +99,18 @@ impl Store {
   }
 
   /// Stores a finished compile. `names` are files in `out_dir`; the `.d` file and the
-  /// captured output are stored with the out-dir replaced by the token. A concurrent writer
-  /// of the same key wins and this one is dropped.
-  pub fn put(&self, key: &Digest, out_dir: &Path, names: &[String], stdout: &[u8], stderr: &[u8]) -> io::Result<()> {
+  /// captured output are stored with the out-dir replaced by the token. `session` is the
+  /// incremental session the compile finalized, stored under `incremental/`. A concurrent
+  /// writer of the same key wins and this one is dropped.
+  pub fn put(
+    &self,
+    key: &Digest,
+    out_dir: &Path,
+    names: &[String],
+    stdout: &[u8],
+    stderr: &[u8],
+    session: Option<&Session>,
+  ) -> io::Result<()> {
     let tmp_root = self.root.join("tmp");
     fs::create_dir_all(&tmp_root)?;
     let temp = tmp_root.join(format!("{}.{}", hex(key), std::process::id()));
@@ -118,6 +128,15 @@ impl Store {
       }
       fs::write(temp.join("stdout"), to_token(stdout, out_dir))?;
       fs::write(temp.join("stderr"), to_token(stderr, out_dir))?;
+      if let Some(session) = session {
+        let crate_dir = session.crate_dir.file_name().ok_or_else(|| io::Error::other("session has no crate dir"))?;
+        let dest = temp.join("incremental").join(crate_dir);
+        fs::create_dir_all(&dest)?;
+        clone::clone_tree(&session.path(), &dest.join(&session.name))?;
+        if let Some(lock) = session.lock_name() {
+          fs::File::create(dest.join(lock))?;
+        }
+      }
       fs::File::create(temp.join("last-used"))?;
 
       let dest = self.entry_dir(key);
@@ -187,10 +206,7 @@ impl Store {
       }
       for entry in fs::read_dir(shard.path())?.flatten() {
         let dir = entry.path();
-        let mut size = 0;
-        for file in fs::read_dir(&dir)?.flatten() {
-          size += file.metadata().map_or(0, |m| m.len());
-        }
+        let size = tree_size(&dir);
         let used = fs::metadata(dir.join("last-used"))
           .and_then(|m| m.modified())
           .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -221,7 +237,39 @@ impl Store {
   }
 }
 
+fn tree_size(dir: &Path) -> u64 {
+  let Ok(entries) = fs::read_dir(dir) else { return 0 };
+  entries
+    .flatten()
+    .map(|entry| match entry.file_type() {
+      Ok(t) if t.is_dir() => tree_size(&entry.path()),
+      _ => entry.metadata().map_or(0, |m| m.len()),
+    })
+    .sum()
+}
+
 impl Entry {
+  /// Replaces the crate's incremental dir under `incremental_root` with the session stored
+  /// with this entry. `Ok(false)` when the entry holds none. A failed restore removes the
+  /// crate's incremental dir, which rustc treats as no previous session.
+  pub fn restore_incremental(&self, incremental_root: &Path) -> io::Result<bool> {
+    let stored = self.dir.join("incremental");
+    let Ok(mut crates) = fs::read_dir(&stored) else { return Ok(false) };
+    let Some(crate_dir) = crates.next().transpose()? else { return Ok(false) };
+    let dest = incremental_root.join(crate_dir.file_name());
+    match fs::remove_dir_all(&dest) {
+      Ok(()) => {}
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+      Err(e) => return Err(e),
+    }
+    fs::create_dir_all(incremental_root)?;
+    let result = clone::clone_tree(&crate_dir.path(), &dest);
+    if result.is_err() {
+      let _ = fs::remove_dir_all(&dest);
+    }
+    result.map(|()| true)
+  }
+
   /// Writes the entry's outputs into `out_dir` with this build's out-dir restored, each one
   /// renamed into place, with a modification time of now.
   pub fn restore(&self, out_dir: &Path, names: &[String]) -> io::Result<()> {
@@ -288,7 +336,7 @@ mod tests {
     let names = vec!["libx-1.rlib".to_string(), "x-1.d".to_string()];
     let key = [7u8; 32];
     assert!(store.get(&key, &names).is_none());
-    store.put(&key, &first, &names, b"", format!("warning in {}", first.display()).as_bytes()).unwrap();
+    store.put(&key, &first, &names, b"", format!("warning in {}", first.display()).as_bytes(), None).unwrap();
 
     let entry = store.get(&key, &names).unwrap();
     entry.restore(&second, &names).unwrap();
@@ -301,6 +349,19 @@ mod tests {
   }
 
   #[test]
+  fn an_entry_size_counts_the_files_in_its_subdirectories() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let entry = store.entry_dir(&[9; 32]);
+    fs::create_dir_all(entry.join("incremental/x-1/s-a")).unwrap();
+    fs::write(entry.join("libx.rlib"), vec![0u8; 100]).unwrap();
+    fs::write(entry.join("incremental/x-1/s-a/dep-graph.bin"), vec![0u8; 1000]).unwrap();
+    let entries = store.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1, 1100);
+  }
+
+  #[test]
   fn gc_removes_least_recently_used_entries_first() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("store"));
@@ -309,7 +370,7 @@ mod tests {
     fs::write(out.join("a.rlib"), vec![0u8; 1000]).unwrap();
     let names = vec!["a.rlib".to_string()];
     for k in 0..3u8 {
-      store.put(&[k; 32], &out, &names, b"", b"").unwrap();
+      store.put(&[k; 32], &out, &names, b"", b"", None).unwrap();
       let used = SystemTime::now() - std::time::Duration::from_secs(1000 - k as u64 * 100);
       let file = fs::File::options().write(true).open(store.entry_dir(&[k; 32]).join("last-used")).unwrap();
       file.set_times(FileTimes::new().set_modified(used)).unwrap();

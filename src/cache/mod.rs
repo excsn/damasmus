@@ -5,6 +5,7 @@
 
 pub mod args;
 pub mod client;
+pub mod incremental;
 pub mod key;
 pub mod protocol;
 pub mod stats;
