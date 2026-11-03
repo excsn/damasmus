@@ -9,7 +9,6 @@ include = [
   "/Cargo.toml",
   "/README.md",
   "/README.USAGE.md",
-  "/BENCHMARKS.md",
 ]
 
 [dependencies]
