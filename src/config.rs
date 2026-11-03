@@ -52,6 +52,8 @@ pub struct CacheConfig {
   pub key_env: Vec<String>,
   /// Files or directories every key includes by content, relative to the working directory.
   pub key_paths: Vec<String>,
+  /// GC compresses an entry no target dir shares once it has gone unused this long.
+  pub compress_after_hours: u64,
 }
 
 impl Default for DedupConfig {
@@ -73,6 +75,7 @@ impl Default for CacheConfig {
       budget_gib: 50,
       key_env: Vec::new(),
       key_paths: Vec::new(),
+      compress_after_hours: 24,
     }
   }
 }
@@ -151,6 +154,10 @@ impl Config {
 
   pub fn prune_older_than(&self) -> Duration {
     Duration::from_secs(self.prune.older_than_days * 24 * 3600)
+  }
+
+  pub fn compress_after(&self) -> Duration {
+    Duration::from_secs(self.cache.compress_after_hours.saturating_mul(3600))
   }
 
   pub fn budget_bytes(&self) -> u64 {

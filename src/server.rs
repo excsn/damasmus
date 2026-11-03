@@ -20,6 +20,8 @@ pub struct ServerOptions {
   pub state_dir: PathBuf,
   pub store_dir: PathBuf,
   pub budget_bytes: u64,
+  /// How long an unshared entry goes unused before GC compresses it.
+  pub compress_after: Duration,
   pub threads: usize,
   /// The server exits after this long without a request.
   pub idle: Duration,
@@ -183,12 +185,13 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
     .map_err(|e| io::Error::other(format!("{e:?}")))?;
   let store = Store::new(options.store_dir.clone());
   let budget = options.budget_bytes;
+  let compress_after = options.compress_after;
   let gc = turnkeeper::job::TKJobRequest::from_interval("store gc", options.gc_every, 0);
   let _ = scheduler
     .add_job_async(gc, move || {
       let store = store.clone();
       Box::pin(async move {
-        match tokio::task::spawn_blocking(move || store.gc(budget)).await {
+        match tokio::task::spawn_blocking(move || store.gc(budget, compress_after)).await {
           Ok(Ok(report)) => {
             tracing::info!(
               compressed = report.compressed_files,

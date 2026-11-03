@@ -673,7 +673,7 @@ fn a_declared_path_is_part_of_the_key() {
 
 fn gc(f: &Fixture) -> String {
   let out = Command::new(DAMASMUS)
-    .args(["cache", "gc", "--budget-gib", "100"])
+    .args(["cache", "gc", "--budget-gib", "100", "--compress-after-hours", "0"])
     .env("DAMASMUS_STORE", &f.store)
     .env("DAMASMUS_STATE_DIR", &f.state)
     .output()
@@ -717,6 +717,8 @@ fn gc_compresses_entries_no_target_dir_shares_and_they_still_hit() {
 
   ok(cargo_incremental(&f, "p2", &["build"]));
   assert_eq!(stats(&f).0, 1, "a compressed entry still hits");
+  assert_eq!(stored_files(&f, ".zst"), 0, "the hit expanded the entry back into clones");
+  assert!(unshared_bytes(&f) * 2 < after, "the expanded entry shares its blocks with p2 again");
   assert!(run_bin(&f, "p2") == "hello ".repeat(100_000).trim_end(), "p2 prints the stored greeting");
   assert_eq!(sessions(&f, "p2", "shared").len(), 1, "its session is restored too");
   let again = ok(cargo_incremental(&f, "p2", &["build", "-v"]));
@@ -734,4 +736,21 @@ fn a_compressed_build_script_keeps_its_executable_mode() {
 
   ok(cargo(&f, "p2", &["build"]));
   assert_eq!(run_bin(&f, "p2"), "generated");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gc_leaves_recently_used_entries_uncompressed() {
+  let f = fixture();
+  write(&f.root.join("shared/src/greeting.txt"), &"hello ".repeat(100_000));
+  ok(cargo(&f, "p1", &["build"]));
+  fs::remove_dir_all(f.root.join("p1/target")).unwrap();
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "gc", "--budget-gib", "100"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  assert_eq!(stored_files(&f, ".zst"), 0, "an entry used within a day stays a plain file");
 }

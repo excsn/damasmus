@@ -101,6 +101,9 @@ enum CacheCommand {
     /// Budget in GiB. Overrides the config.
     #[arg(long)]
     budget_gib: Option<u64>,
+    /// Compress entries no target dir shares once unused this many hours. Overrides the config.
+    #[arg(long)]
+    compress_after_hours: Option<u64>,
   },
 }
 
@@ -251,6 +254,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         state_dir,
         store_dir: config.store_dir(),
         budget_bytes: config.budget_bytes(),
+        compress_after: config.compress_after(),
         threads,
         idle: Duration::from_secs(idle_secs),
         gc_every: Duration::from_secs(600),
@@ -319,9 +323,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
           }
         }
-        CacheCommand::Gc { budget_gib } => {
+        CacheCommand::Gc { budget_gib, compress_after_hours } => {
           let budget = budget_gib.map_or_else(|| config.budget_bytes(), |g| g.saturating_mul(1 << 30));
-          let report = store.gc(budget).map_err(|e| e.to_string())?;
+          let compress_after = compress_after_hours.map_or_else(|| config.compress_after(), |h| Duration::from_secs(h * 3600));
+          let report = store.gc(budget, compress_after).map_err(|e| e.to_string())?;
           println!("Compressed {} files, saving {}", report.compressed_files, human(report.compressed_saved));
           println!("Removed {} entries, {}", report.removed_entries, human(report.removed_bytes));
         }

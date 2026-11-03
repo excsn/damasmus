@@ -6,7 +6,7 @@ use std::fs::{self, FileTimes};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Stands in for the build's `--out-dir` inside stored `.d` files and replayed output, so an
 /// entry written by one target dir serves another.
@@ -307,12 +307,16 @@ impl Store {
     Ok(Some(total))
   }
 
-  /// Compresses every stored file no target dir shares, then removes the least recently used
-  /// entries until the store holds at most `budget` bytes.
-  pub fn gc(&self, budget: u64) -> io::Result<GcReport> {
+  /// Compresses the stored files no target dir shares in entries unused for at least
+  /// `compress_after`, then removes the least recently used entries until the store holds at
+  /// most `budget` bytes.
+  pub fn gc(&self, budget: u64, compress_after: Duration) -> io::Result<GcReport> {
     let mut report = GcReport::default();
-    for (dir, _, _) in self.entries()? {
-      compact_tree(&dir, &mut report);
+    let now = SystemTime::now();
+    for (dir, _, used) in self.entries()? {
+      if now.duration_since(used).unwrap_or_default() >= compress_after {
+        compact_tree(&dir, &mut report);
+      }
     }
     let mut entries = self.entries()?;
     let mut total: u64 = entries.iter().map(|e| e.1).sum();
@@ -357,16 +361,38 @@ fn stored(dir: &Path, name: &str) -> Option<PathBuf> {
   packed.is_file().then_some(packed)
 }
 
-/// Writes a stored file to `dst`: decompressed when it was compressed, otherwise cloned.
+/// Clones a stored file to `dst`. A compressed file is first expanded back into a plain file
+/// in the store, so the store copy and `dst` share blocks and the next hit is a plain clone.
 fn unpack(src: &Path, dst: &Path) -> io::Result<()> {
-  if src.extension().is_some_and(|e| e == "zst") {
-    let mut reader = fs::File::open(src)?;
-    let mut writer = fs::File::options().write(true).create_new(true).open(dst)?;
+  let plain = match src.to_string_lossy().strip_suffix(COMPRESSED) {
+    Some(stem) => expand(src, Path::new(stem))?,
+    None => src.to_path_buf(),
+  };
+  clone::clone_or_copy(&plain, dst)
+}
+
+/// Decompresses `packed` into `plain` beside it and removes `packed`. Another process may
+/// have expanded it first, in which case its plain file is used.
+fn expand(packed: &Path, plain: &Path) -> io::Result<PathBuf> {
+  let mut temp_name = plain.file_name().unwrap_or_default().to_os_string();
+  temp_name.push(format!(".expand{}", std::process::id()));
+  let temp = plain.with_file_name(temp_name);
+  let result = (|| {
+    let mut reader = fs::File::open(packed)?;
+    let mut writer = fs::File::options().write(true).create_new(true).open(&temp)?;
     zstd::stream::copy_decode(&mut reader, &mut writer)?;
-    writer.set_permissions(reader.metadata()?.permissions())
-  } else {
-    clone::clone_or_copy(src, dst)
+    writer.set_permissions(reader.metadata()?.permissions())?;
+    fs::rename(&temp, plain)?;
+    let _ = fs::remove_file(packed);
+    Ok(plain.to_path_buf())
+  })();
+  if result.is_err() {
+    let _ = fs::remove_file(&temp);
+    if plain.is_file() {
+      return Ok(plain.to_path_buf());
+    }
   }
+  result
 }
 
 /// [`unpack`] for every file under `src`, with compressed files losing their suffix.
@@ -607,7 +633,7 @@ mod tests {
       file.set_times(FileTimes::new().set_modified(used)).unwrap();
     }
 
-    let report = store.gc(2000).unwrap();
+    let report = store.gc(2000, Duration::MAX).unwrap();
     assert_eq!(report.removed_entries, 1);
     assert!(!store.entry_dir(&[0; 32]).exists(), "the oldest entry goes first");
     assert!(store.entry_dir(&[2; 32]).exists());
