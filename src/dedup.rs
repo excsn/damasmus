@@ -1,7 +1,7 @@
 use crate::clone;
 use crate::journal::Journal;
 use crate::measure::{Digest, FileAt, FileEntry, ScanError, measure_with_memo};
-use crate::memo::Memo;
+use crate::memo::{Memo, MemoRecord};
 use crate::pool::Pool;
 
 use std::collections::HashMap;
@@ -37,6 +37,8 @@ pub struct DedupReport {
   pub skipped_changed: usize,
   pub skipped_other_volume: usize,
   pub recovered_temps: usize,
+  /// Every replaced path with its kept copy, first path of each inode only.
+  pub swaps: Vec<(PathBuf, PathBuf)>,
   pub errors: Vec<ScanError>,
 }
 
@@ -80,7 +82,9 @@ struct Swap {
 }
 
 enum Outcome {
-  Swapped { at: FileAt, len: u64, ino: u64 },
+  /// `replaced` holds each replaced path with the inode of its clone. A dry run reports the
+  /// paths with their current inode.
+  Swapped { at: FileAt, len: u64, keep: PathBuf, replaced: Vec<(PathBuf, u64)> },
   Changed,
   Failed(ScanError),
 }
@@ -136,24 +140,28 @@ fn run_swap(swap: Swap, journal: &Journal, dry_run: bool) -> Outcome {
     return Outcome::Swapped {
       at: swap.at,
       len: swap.stamp.len,
-      ino: swap.stamp.ino,
+      keep: swap.keep.clone(),
+      replaced: swap.paths.iter().map(|p| (p.clone(), swap.stamp.ino)).collect(),
     };
   }
 
+  let mut replaced = Vec::with_capacity(swap.paths.len());
   for path in &swap.paths {
     match replace_one(&swap, path, journal) {
       Ok(true) => {}
       Ok(false) => return Outcome::Changed,
       Err(e) => return failed(path, e),
     }
+    match Stamp::now(path) {
+      Ok(stamp) => replaced.push((path.clone(), stamp.ino)),
+      Err(e) => return failed(path, e),
+    }
   }
-  match Stamp::now(&swap.paths[0]) {
-    Ok(stamp) => Outcome::Swapped {
-      at: swap.at,
-      len: stamp.len,
-      ino: stamp.ino,
-    },
-    Err(e) => failed(&swap.paths[0], e),
+  Outcome::Swapped {
+    at: swap.at,
+    len: swap.stamp.len,
+    keep: swap.keep.clone(),
+    replaced,
   }
 }
 
@@ -224,14 +232,30 @@ pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
     .await
     .map_err(io::Error::other)?;
 
+  let mut link_clones = Vec::new();
   for outcome in outcomes {
     match outcome {
-      Outcome::Swapped { at, len, ino } => {
+      Outcome::Swapped { at, len, keep, replaced } => {
         report.swapped_files += 1;
+        report.swaps.push((replaced[0].0.clone(), keep));
         report.swapped_bytes += len;
         if !dry_run {
+          let file = &mut m.targets[at.0].files[at.1];
+          file.ino = replaced[0].1;
+          let digest = m.hashes[&at];
+          for (path, ino) in &replaced[1..] {
+            link_clones.push((
+              path.clone(),
+              MemoRecord {
+                len: file.len,
+                mtime_ns: file.mtime_ns,
+                ino: *ino,
+                digest,
+                cloned: true,
+              },
+            ));
+          }
           m.cloned.insert(at);
-          m.targets[at.0].files[at.1].ino = ino;
         }
       }
       Outcome::Changed => report.skipped_changed += 1,
@@ -240,7 +264,9 @@ pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
   }
 
   if !dry_run {
-    Memo::save(&options.state_dir, m.memo_entries())?;
+    let mut entries = m.memo_entries();
+    entries.append(&mut link_clones);
+    Memo::save(&options.state_dir, entries)?;
   }
   Ok(report)
 }

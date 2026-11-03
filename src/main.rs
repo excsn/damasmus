@@ -32,6 +32,9 @@ enum Command {
     /// Leave files written within this many seconds alone. Overrides the config.
     #[arg(long)]
     min_age_secs: Option<u64>,
+    /// Print every replaced path with the copy it now shares blocks with.
+    #[arg(long)]
+    list: bool,
   },
   /// Remove incremental compilation state of crates not rebuilt recently.
   Prune {
@@ -87,6 +90,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       roots: given,
       dry_run,
       min_age_secs,
+      list,
     } => {
       let options = damasmus::dedup::DedupOptions {
         roots: roots(given, &config)?,
@@ -113,6 +117,13 @@ async fn run(cli: Cli) -> Result<(), String> {
       }
       println!("Errors: {}", r.errors.len());
       println!("Took {:.1} s with {threads} threads.", started.elapsed().as_secs_f64());
+      if list {
+        let mut swaps = r.swaps.clone();
+        swaps.sort();
+        for (path, keep) in swaps {
+          println!("{} <- {}", path.display(), keep.display());
+        }
+      }
       print_errors(&r.errors);
     }
     Command::Prune {

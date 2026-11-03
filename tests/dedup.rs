@@ -153,7 +153,7 @@ async fn a_file_with_an_unknown_hard_link_is_skipped() {
 #[tokio::test]
 async fn known_hard_links_are_all_replaced() {
   let f = fixture();
-  let uplift = f.root.join("c/target/release/libserde.rlib");
+  let uplift = f.root.join("c/target/release/deps/serde-0123456789abcdef.cgu1.rcgu.o");
   fs::hard_link(&f.c, &uplift).unwrap();
 
   let report = dedup(&options(&f)).await.unwrap();
@@ -162,6 +162,9 @@ async fn known_hard_links_are_all_replaced() {
   assert_eq!(fs::read(&uplift).unwrap(), bytes(7));
   assert_eq!(fs::metadata(&uplift).unwrap().nlink(), 1);
   assert_eq!(fs::metadata(&f.c).unwrap().nlink(), 1);
+
+  let again = dedup(&options(&f)).await.unwrap();
+  assert_eq!(again.swapped_files, 0, "every replaced link is already a clone: {:?}", again.swaps);
 }
 
 #[tokio::test]
