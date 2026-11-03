@@ -22,7 +22,7 @@ const RUSTC_ENV: &[&str] = &[
   "SDKROOT",
 ];
 
-/// Where file digests come from: hashed here, or answered by the server's memo.
+/// Where file digests come from: hashed here or answered by the server's memo.
 pub trait Digests {
   fn digest(&self, path: &Path) -> io::Result<Digest>;
 

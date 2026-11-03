@@ -40,6 +40,20 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
   state_dir.join("server.sock")
 }
 
+/// Whether a Unix socket can be bound at `path`: it has to fit `sockaddr_un.sun_path` with
+/// its terminating NUL.
+pub fn socket_path_usable(path: &Path) -> bool {
+  use std::os::unix::ffi::OsStrExt;
+  // SAFETY: sockaddr_un is plain data and all zeroes is a valid value for it.
+  let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+  path.as_os_str().as_bytes().len() < addr.sun_path.len()
+}
+
+/// Written when a started server never answered. Wrappers skip starting another for a while.
+pub fn failed_marker_path(state_dir: &Path) -> PathBuf {
+  state_dir.join("server.failed")
+}
+
 pub fn lock_path(state_dir: &Path) -> PathBuf {
   state_dir.join("server.lock")
 }

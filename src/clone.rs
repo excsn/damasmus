@@ -43,7 +43,7 @@ pub fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
   Err(io::Error::new(io::ErrorKind::Unsupported, "file clones are supported on macOS and Linux only"))
 }
 
-/// Clones `src` to `dst`, or copies it when the volume cannot clone.
+/// Clones `src` to `dst`. Copies it when the volume cannot clone.
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
   match clone_file(src, dst) {
     Ok(()) => Ok(()),

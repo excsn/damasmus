@@ -40,7 +40,7 @@ const TAKES_VALUE: &[&str] = &[
 ];
 
 /// One argument after its flag is split from its value: `--emit=link` and `--emit link` both
-/// give `flag: "--emit", value: "link"`, and `-Copt-level=0` gives `-C` with `opt-level=0`.
+/// give `flag: "--emit", value: "link"`. `-Copt-level=0` gives `-C` with `opt-level=0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arg {
   pub flag: Option<String>,
@@ -161,7 +161,7 @@ impl Invocation {
     inv
   }
 
-  /// Why this invocation cannot be served from the cache, or `None` when it can.
+  /// Why this invocation cannot be served from the cache. `None` when it can.
   pub fn uncacheable(&self) -> Option<&'static str> {
     if self.crate_name.is_none() {
       return Some("no crate name");

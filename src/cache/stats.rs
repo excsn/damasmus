@@ -10,7 +10,7 @@ const FILE: &str = "cache-stats.log";
 pub enum Event {
   Hit,
   Miss,
-  /// Not cacheable, or the key could not be worked out. The reason is logged with it.
+  /// Not cacheable or the key could not be worked out. The reason is logged with it.
   PassThrough,
   /// A miss where rustc failed, so nothing was stored. Counted as a miss too.
   Failed,

@@ -1,5 +1,5 @@
 use super::key::{Digests, Direct};
-use super::protocol::{Request, Response, from_hex, socket_path};
+use super::protocol::{Request, Response, failed_marker_path, from_hex, socket_path, socket_path_usable};
 use super::wrapper::Context;
 use crate::measure::Digest;
 
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a wrapper waits for a server it just started to come up.
 const STARTUP_WAIT: Duration = Duration::from_millis(1500);
+/// How long wrappers skip starting a server after one never answered.
+pub const FAILED_BACKOFF: Duration = Duration::from_secs(30);
 
 /// A connection to the damasmus server.
 pub struct Client {
@@ -30,18 +32,40 @@ impl Client {
     })
   }
 
-  /// Connects, starting a server when none answers.
+  /// Connects, starting a server when none answers. Gives up at once when no server can
+  /// listen at this state dir: its socket path is too long or a server started there within
+  /// the last [`FAILED_BACKOFF`] never answered.
   pub fn connect_or_start(state_dir: &Path) -> io::Result<Self> {
+    if !socket_path_usable(&socket_path(state_dir)) {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
+    }
     if let Ok(client) = Self::connect(state_dir) {
       return Ok(client);
     }
-    crate::server::spawn_background(&std::env::current_exe()?)?;
+    let marker = failed_marker_path(state_dir);
+    let recently_failed = std::fs::metadata(&marker)
+      .and_then(|m| m.modified())
+      .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < FAILED_BACKOFF));
+    if recently_failed {
+      return Err(io::Error::other("a server started here recently never answered"));
+    }
+
+    let mut child = crate::server::spawn_background(&std::env::current_exe()?)?;
     let deadline = Instant::now() + STARTUP_WAIT;
     loop {
       match Self::connect(state_dir) {
         Ok(client) => return Ok(client),
-        Err(e) if Instant::now() >= deadline => return Err(e),
-        Err(_) => std::thread::sleep(Duration::from_millis(15)),
+        Err(e) if Instant::now() >= deadline => {
+          let _ = std::fs::create_dir_all(state_dir);
+          let _ = std::fs::write(&marker, b"");
+          return Err(e);
+        }
+        Err(_) => {
+          // A spawned server that finds another holding the lock exits at once; reaping it
+          // here keeps it from lingering as a zombie while that other server comes up.
+          let _ = child.try_wait();
+          std::thread::sleep(Duration::from_millis(15));
+        }
       }
     }
   }

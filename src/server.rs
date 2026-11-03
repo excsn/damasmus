@@ -223,10 +223,17 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
   Ok(())
 }
 
-/// Starts a detached `damasmus server` in its own session, with stdio closed.
-pub fn spawn_background(exe: &Path) -> io::Result<()> {
+/// Starts a detached `damasmus server` in its own session, with stdio closed. Refuses any
+/// binary not named `damasmus`, so a test harness never starts copies of itself.
+pub fn spawn_background(exe: &Path) -> io::Result<std::process::Child> {
   use std::os::unix::process::CommandExt;
   use std::process::{Command, Stdio};
+  if exe.file_name().is_none_or(|name| name != "damasmus") {
+    return Err(io::Error::new(
+      io::ErrorKind::Unsupported,
+      format!("{} is not damasmus", exe.display()),
+    ));
+  }
   let mut command = Command::new(exe);
   command
     .arg("server")
@@ -240,5 +247,5 @@ pub fn spawn_background(exe: &Path) -> io::Result<()> {
       Ok(())
     });
   }
-  command.spawn().map(|_| ())
+  command.spawn()
 }

@@ -210,7 +210,7 @@ fn tee<R: Read + Send + 'static, W: Write>(mut from: R, mut to: impl FnMut() -> 
 }
 
 /// Runs rustc, forwarding its output as it arrives so Cargo sees each artifact notice when
-/// rustc writes it, and returns the exit code with both streams.
+/// rustc writes it. Returns the exit code with both streams.
 fn compile(rustc: &OsString, args: &[OsString]) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
   let mut child = Command::new(rustc)
     .args(args)

@@ -129,6 +129,19 @@ fn local_and_server_invocations_share_one_store() {
 }
 
 #[test]
+fn an_unusable_socket_path_falls_back_at_once() {
+  let dir = tempfile::tempdir().unwrap();
+  let long = dir.path().canonicalize().unwrap().join("x".repeat(120));
+  let started = Instant::now();
+  assert!(damasmus::cache::client::Client::connect_or_start(&long).is_err());
+  assert!(
+    started.elapsed() < Duration::from_millis(100),
+    "took {:?} to give up on a socket path that cannot exist",
+    started.elapsed()
+  );
+}
+
+#[test]
 fn builds_still_work_when_no_server_can_start() {
   let dir = tempfile::tempdir().unwrap();
   let long = dir.path().canonicalize().unwrap().join("x".repeat(120));

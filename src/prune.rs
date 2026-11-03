@@ -16,7 +16,7 @@ pub struct PruneOptions {
 
 #[derive(Debug, Default)]
 pub struct PruneReport {
-  /// `incremental/<crate>-<hash>` directories removed, or that a dry run would remove.
+  /// `incremental/<crate>-<hash>` directories removed. A dry run counts what it would remove.
   pub removed_units: usize,
   pub removed_bytes: u64,
   pub kept_units: usize,
