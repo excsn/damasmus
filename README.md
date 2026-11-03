@@ -2,7 +2,7 @@
 
 `damasmus` is a rustc cache and Cargo target dir deduplicator written in Rust. It caches library, proc-macro, build-script and incremental compiles in one store that every project on the machine shares. It also replaces duplicate build artifacts with copy-on-write clones.
 
-**A second target dir builds in 5.58 s with DamasMus, against 8.56 s with no wrapper and 9.37 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all.
+**A second target dir of snapfire's FSR workspace, about 800 crates, builds in 28.8 s with DamasMus, against 47.7 s with no wrapper and 44.5 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all.
 
 **Dedup freed 5.8 GiB across 29 target dirs on a working machine** without Cargo rebuilding anything afterwards.
 
@@ -14,11 +14,11 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 |---|---|---|---|
 | damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
 | damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
-| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
-| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
-| Edit a workspace crate after a hit | 1.80 s | 1.85 s | 2.63 s |
-| Edit it again | 1.02 s | 0.98 s | 0.89 s |
-| Revert the edit | 0.94 s | 0.90 s | **0.58 s** |
+| snapfire fsr, empty cache | 49.13 s | 52.59 s | 50.09 s |
+| snapfire fsr, second target dir | 47.72 s | 44.53 s | **28.82 s** |
+| Edit `snapfire_fsr_ir` after a hit | 8.01 s | 13.06 s | 17.89 s |
+| Edit it again | 12.31 s | 12.41 s | 11.30 s |
+| Revert the edit | 11.59 s | 11.13 s | **5.99 s** |
 
 ## Install
 
@@ -65,6 +65,7 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 
 ## Limits
 
+* The first edit after a hit compiles the edited crate and everything downstream of it without incremental reuse, once, since those crates came from the store with no incremental state.
 * A workspace's own crates key on the checkout's path, so a worktree at another path compiles them again. Dependencies from crates.io hit from any checkout.
 * Binaries pass straight to rustc. Only build scripts built without debug info are cached.
 * A library served from another target dir keeps that dir's path in the debug info of code generated into `OUT_DIR`.
