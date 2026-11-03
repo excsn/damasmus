@@ -26,7 +26,14 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 cargo install damasmus
 ```
 
-Runs on macOS (APFS) and Linux (Btrfs, XFS).
+Then make it Cargo's wrapper for every build in `~/.cargo/config.toml`:
+
+```toml
+[build]
+rustc-wrapper = "damasmus"
+```
+
+The first build starts the cache server on its own. Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 ## What it does
 
