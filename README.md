@@ -1,6 +1,6 @@
 # DamasMus
 
-DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. Not published yet. The task guide is [README.USAGE.md](README.USAGE.md).
+DamasMus cuts the disk space and compile time that Rust build output costs across many projects and worktrees. The task guide is [README.USAGE.md](README.USAGE.md).
 
 ## Install
 
@@ -59,7 +59,7 @@ Editing the damasmus library in each second target dir, then putting it back:
 * sccache does not cache incremental compiles or crates that invoke the linker, which includes every proc-macro. Its README lists both as known caveats. DamasMus caches both.
 * In the damasmus second target dir above, sccache hit 131 compiles and missed 20 but built no faster than no wrapper. It still compiled the 33 proc-macro, build-script and binary crates it passes through on every build.
 * sccache's server has frozen in the middle of Rust builds here and needed a restart before builds would finish.
-* sccache can match paths across checkouts with `SCCACHE_BASEDIRS`. DamasMus has no equivalent yet.
+* sccache can match paths across checkouts with `SCCACHE_BASEDIRS`. DamasMus has no equivalent.
 
 ## Limits
 
