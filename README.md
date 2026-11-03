@@ -14,6 +14,8 @@ Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts
 |---|---|---|---|
 | damasmus, empty cache | 8.94 s | 10.48 s | 8.82 s |
 | damasmus, second target dir | 8.56 s | 9.37 s | **5.58 s** |
+| fst_incremental tests, empty cache | 7.46 s | 8.08 s | 8.00 s |
+| fst_incremental tests, second target dir | 7.42 s | 7.47 s | **3.88 s** |
 | snapfire fsr, empty cache | 49.13 s | 52.59 s | 50.09 s |
 | snapfire fsr, second target dir | 47.72 s | 44.53 s | **28.82 s** |
 | Edit `snapfire_fsr_ir` after a hit | 8.01 s | 13.06 s | 17.89 s |
