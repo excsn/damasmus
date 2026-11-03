@@ -258,7 +258,7 @@ docker run -v /excsn/cache/damasmus:/cache/damasmus -e DAMASMUS_MODE=local -e DA
 RUN --mount=type=cache,target=/cache/damasmus DAMASMUS_MODE=local DAMASMUS_STORE=/cache/damasmus cargo build
 ```
 
-Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins.
+Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins. When two builds need the same crate at once, one compiles it and the other waits for its entry, so it compiles once. The wait shows in `damasmus cache stats` as a hit "after waiting".
 
 ## Error Handling
 

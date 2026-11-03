@@ -98,18 +98,23 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
   };
 
-  if let Some(dep_info) = ctx
-    .store
-    .manifest(&manifest, &roots)
-    .map(|(files, env)| key::from_manifest(files, env))
-  {
-    if let Ok((key, _)) = key::finish(&base, &cwd, &roots, &dep_info, digests.as_ref()) {
-      if serve(&ctx, &key, &roots, &names, inv.incremental.as_deref()) {
-        stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
-        super::client::notify(&ctx, &key, true);
-        return 0;
-      }
-    }
+  let lookup = || -> Option<crate::measure::Digest> {
+    let (files, env) = ctx.store.manifest(&manifest, &roots)?;
+    let (key, _) = key::finish(&base, &cwd, &roots, &key::from_manifest(files, env), digests.as_ref()).ok()?;
+    serve(&ctx, &key, &roots, &names, inv.incremental.as_deref()).then_some(key)
+  };
+  if let Some(key) = lookup() {
+    stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
+    super::client::notify(&ctx, &key, true);
+    return 0;
+  }
+  // Held until this process exits, so a concurrent compile of the same crate waits for this
+  // one's entry instead of compiling it too.
+  let _in_flight = ctx.store.lock(&manifest).ok();
+  if let Some(key) = lookup() {
+    stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "after waiting");
+    super::client::notify(&ctx, &key, true);
+    return 0;
   }
 
   let snapshot = inv

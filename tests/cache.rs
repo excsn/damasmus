@@ -546,3 +546,45 @@ fn explain_of_a_crate_never_compiled_is_an_error() {
   assert!(!out.status.success());
   assert!(String::from_utf8_lossy(&out.stderr).contains("no miss of nope"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn two_builds_at_once_compile_a_shared_crate_once() {
+  let f = fixture();
+  let log = f.root.join("rustc-calls.log");
+  let script = f.root.join("slow-rustc");
+  write(
+    &script,
+    &format!(
+      "#!/bin/sh\ncase \"$*\" in *\"--crate-name shared \"*) echo shared >> {}; sleep 2;; esac\nexec rustc \"$@\"\n",
+      log.display()
+    ),
+  );
+  Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+
+  let spawn = |project: &str| {
+    Command::new("cargo")
+      .args(["build", "--offline"])
+      .current_dir(f.root.join(project))
+      .env("RUSTC", &script)
+      .env("RUSTC_WRAPPER", DAMASMUS)
+      .env("DAMASMUS_MODE", "local")
+      .env("DAMASMUS_STORE", &f.store)
+      .env("DAMASMUS_STATE_DIR", &f.state)
+      .env("CARGO_TARGET_DIR", f.root.join(format!("{project}/target")))
+      .env("CARGO_INCREMENTAL", "0")
+      .env_remove("RUSTFLAGS")
+      .spawn()
+      .unwrap()
+  };
+  let mut first = spawn("p1");
+  let mut second = spawn("p2");
+  assert!(first.wait().unwrap().success());
+  assert!(second.wait().unwrap().success());
+
+  let calls = fs::read_to_string(&log).unwrap();
+  assert_eq!(calls.lines().count(), 1, "rustc compiled shared {} times", calls.lines().count());
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 1));
+  assert_eq!(run_bin(&f, "p1"), "hello");
+  assert_eq!(run_bin(&f, "p2"), "hello");
+}

@@ -211,6 +211,24 @@ impl Store {
     result
   }
 
+  /// Takes the in-flight lock for a manifest key, waiting while another process holds it. The
+  /// lock is released when the returned file is dropped or the process exits.
+  pub fn lock(&self, manifest: &Digest) -> io::Result<fs::File> {
+    let dir = self.root.join("locks");
+    fs::create_dir_all(&dir)?;
+    let file = fs::File::options().create(true).truncate(false).write(true).open(dir.join(hex(manifest)))?;
+    loop {
+      // SAFETY: the descriptor belongs to `file`, which outlives the call.
+      if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } == 0 {
+        return Ok(file);
+      }
+      let error = io::Error::last_os_error();
+      if error.kind() != io::ErrorKind::Interrupted {
+        return Err(error);
+      }
+    }
+  }
+
   fn manifest_path(&self, key: &Digest) -> PathBuf {
     let hex = hex(key);
     self.root.join("manifests").join(&hex[..2]).join(hex)
