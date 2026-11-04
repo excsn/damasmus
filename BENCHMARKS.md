@@ -35,22 +35,24 @@ snapfire fsr ran in the second, with two clones of the same commit at different 
 
 Every run used its own fresh target dir. No wrapper has no cache, so its "empty cache" figure is the first run and its other figures are the last.
 
+Those two sittings were on 2026-11-03. The DamasMus column was measured again on 2026-11-04 with damasmus at 7584422, on the same commits of the three projects and in the same order with the no-wrapper and sccache runs left out. The no-wrapper and sccache columns are from 2026-11-03.
+
 ## Fresh Builds
 
 The same rows as the README table.
 
 | Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| damasmus, empty cache | 11.30 s | 12.96 s | 10.77 s |
-| damasmus, second target dir | 10.69 s | 10.65 s | **6.25 s** |
-| fst_incremental tests, empty cache | 8.92 s | 8.98 s | 8.63 s |
-| fst_incremental tests, second target dir | 9.11 s | 7.38 s | **4.57 s** |
-| snapfire fsr, empty cache | 58.25 s | 58.98 s | 50.87 s |
-| snapfire fsr, second target dir | 60.11 s | 42.78 s | **24.37 s** |
-| snapfire fsr, checkout at another path | 60.11 s | 42.91 s | **36.23 s** |
+| damasmus, empty cache | 11.30 s | 12.96 s | 9.87 s |
+| damasmus, second target dir | 10.69 s | 10.65 s | **5.61 s** |
+| fst_incremental tests, empty cache | 8.92 s | 8.98 s | 7.39 s |
+| fst_incremental tests, second target dir | 9.11 s | 7.38 s | **4.02 s** |
+| snapfire fsr, empty cache | 58.25 s | 58.98 s | 49.79 s |
+| snapfire fsr, second target dir | 60.11 s | 42.78 s | **19.71 s** |
+| snapfire fsr, checkout at another path | 60.11 s | 42.91 s | **29.08 s** |
 
 * The binaries still compile and link in every DamasMus run. Everything else in a second target dir comes from the store.
-* In checkout B, 14 compiles missed: `snapfire_media`, `snapfire_compiler_wire`, `snapfire_tailwind`, `snapfire_lint`, `snapfire_sitemap` and `rquickjs_sys`, plus the fsr crates that depend on the first five. The snapfire crates are path dependencies from outside the fsr workspace, which Cargo gives a different `-C metadata` in each checkout. The `rquickjs_sys` miss was not traced.
+* In checkout B, 14 compiles missed: `snapfire_media`, `snapfire_compiler_wire`, `snapfire_tailwind`, `snapfire_lint`, `snapfire_sitemap` and `rquickjs_sys`, plus the fsr crates that depend on the first five. The snapfire crates are path dependencies from outside the fsr workspace, which Cargo gives a different `-C metadata` in each checkout. `rquickjs_sys` also missed in the second target dir in A. Neither `rquickjs_sys` miss was traced.
 
 ## Edits and Reverts
 
@@ -60,20 +62,20 @@ The README rows:
 
 | Change | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| Edit `snapfire_fsr_ir` after a hit | 9.22 s | 13.39 s | 15.91 s |
-| Edit it again | 11.09 s | 12.44 s | 11.09 s |
-| Revert the edit | 12.87 s | 11.39 s | **6.87 s** |
+| Edit `snapfire_fsr_ir` after a hit | 9.22 s | 13.39 s | 10.81 s |
+| Edit it again | 11.09 s | 12.44 s | **8.59 s** |
+| Revert the edit | 12.87 s | 11.39 s | **3.25 s** |
 
 The same three steps on damasmus:
 
 | Change | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| Edit the damasmus lib after a hit | 2.17 s | 2.15 s | 3.34 s |
-| Edit it again | 1.38 s | 1.26 s | 1.25 s |
-| Revert the edit | 1.24 s | 1.12 s | **0.79 s** |
+| Edit the damasmus lib after a hit | 2.17 s | 2.15 s | 2.36 s |
+| Edit it again | 1.38 s | 1.26 s | **1.24 s** |
+| Revert the edit | 1.24 s | 1.12 s | **0.67 s** |
 
-* The first edit after a hit is slower once. The store restores the incremental session each crate's compile wrote. rustc reuses its type checking but redoes code generation for the edited crate and every crate downstream of it. Each restored proc-macro dylib also costs about 0.17 s the first time macOS loads it.
-* From the second edit on, DamasMus matches a build with no wrapper.
+* The first edit after a hit is slower once. The store restores the incremental session each crate's compile wrote. rustc reuses its type checking but redoes code generation for the edited crate and every crate downstream of it.
+* From the second edit on, DamasMus takes no longer than a build with no wrapper.
 * Reverting an edit or switching back to a branch built before gets the crates from the store.
 
 ## Cache Counts
@@ -82,13 +84,13 @@ Totals over every run in the sitting for each tool. The snapfire fsr row covers 
 
 | Project | sccache hits | sccache misses | DamasMus hits | DamasMus misses |
 |---|---|---|---|---|
-| damasmus | 136 | 176 | 190 | 194 |
+| damasmus | 136 | 176 | 191 | 196 |
 | fst_incremental | 70 | 92 | 107 | 111 |
 | snapfire fsr | 800 | 841 | 1371 | 732 |
 
 * sccache could not cache 42 compiles per damasmus build: 33 for their crate type (proc-macros, build scripts and binaries), 2 incremental and 7 others (stdin probes, `-o` and a missing input). On snapfire fsr it could not cache 492: 342 for crate type, 114 incremental and 36 others. Its README lists linker-invoking crates and incremental compiles as known caveats.
-* DamasMus passed through 10 per damasmus build: 9 version, `--print` and stdin probes plus the damasmus binary. On snapfire fsr it passed through 54 and averaged 8 ms a hit and 697 ms a miss.
-* DamasMus's misses include failed compiles (4 per damasmus pair, 12 on snapfire fsr): probes run by build scripts such as proc-macro2's and thiserror's, which test compiler features by compiling under the crate's name.
+* DamasMus passed through 23 over the five damasmus builds: 18 version, `--print` and stdin probes plus the damasmus binary in each build. On snapfire fsr it passed through 56 and averaged 7 ms a hit and 634 ms a miss.
+* DamasMus's misses include failed compiles (4 on damasmus, 12 on snapfire fsr): probes run by build scripts such as proc-macro2's and thiserror's, which test compiler features by compiling under the crate's name.
 
 ## Store Size
 

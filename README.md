@@ -2,26 +2,26 @@
 
 `damasmus` is a rustc cache and Cargo target dir deduplicator written in Rust. It caches library, proc-macro, build-script and incremental compiles in one store that every project on the machine shares. It also replaces duplicate build artifacts with copy-on-write clones.
 
-**A second target dir of snapfire's FSR workspace, about 800 crates, builds in 24.4 s with DamasMus, against 60.1 s with no wrapper and 42.8 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all. A checkout of the same workspace at another path hits too.
+**A second target dir of snapfire's FSR workspace, about 800 crates, builds in 19.7 s with DamasMus, against 60.1 s with no wrapper and 42.8 s with sccache.** Proc-macros and incremental crates come from the store as well, which sccache does not cache at all. A checkout of the same workspace at another path hits too.
 
 **Dedup freed 5.8 GiB across 29 target dirs on a working machine** without Cargo rebuilding anything afterwards.
 
 ## Performance Highlights
 
-Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
+Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. The DamasMus column was measured on 2026-11-04, the other two on 2026-11-03. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
-| damasmus, empty cache | 11.30 s | 12.96 s | 10.77 s |
-| damasmus, second target dir | 10.69 s | 10.65 s | **6.25 s** |
-| fst_incremental tests, empty cache | 8.92 s | 8.98 s | 8.63 s |
-| fst_incremental tests, second target dir | 9.11 s | 7.38 s | **4.57 s** |
-| snapfire fsr, empty cache | 58.25 s | 58.98 s | 50.87 s |
-| snapfire fsr, second target dir | 60.11 s | 42.78 s | **24.37 s** |
-| snapfire fsr, checkout at another path | 60.11 s | 42.91 s | **36.23 s** |
-| Edit `snapfire_fsr_ir` after a hit | 9.22 s | 13.39 s | 15.91 s |
-| Edit it again | 11.09 s | 12.44 s | 11.09 s |
-| Revert the edit | 12.87 s | 11.39 s | **6.87 s** |
+| damasmus, empty cache | 11.30 s | 12.96 s | 9.87 s |
+| damasmus, second target dir | 10.69 s | 10.65 s | **5.61 s** |
+| fst_incremental tests, empty cache | 8.92 s | 8.98 s | 7.39 s |
+| fst_incremental tests, second target dir | 9.11 s | 7.38 s | **4.02 s** |
+| snapfire fsr, empty cache | 58.25 s | 58.98 s | 49.79 s |
+| snapfire fsr, second target dir | 60.11 s | 42.78 s | **19.71 s** |
+| snapfire fsr, checkout at another path | 60.11 s | 42.91 s | **29.08 s** |
+| Edit `snapfire_fsr_ir` after a hit | 9.22 s | 13.39 s | 10.81 s |
+| Edit it again | 11.09 s | 12.44 s | **8.59 s** |
+| Revert the edit | 12.87 s | 11.39 s | **3.25 s** |
 
 ## Install
 

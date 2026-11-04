@@ -17,6 +17,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [Checking and Undoing an Install](#checking-and-undoing-an-install)
 * [Caching rustc](#caching-rustc)
   * [What Gets Cached](#what-gets-cached)
+  * [Loading Restored Outputs](#loading-restored-outputs)
   * [Sharing Across Checkouts](#sharing-across-checkouts)
   * [Reading Cache Stats](#reading-cache-stats)
   * [Explaining a Miss](#explaining-a-miss)
@@ -38,6 +39,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 * **Store**: the content-addressed directory of compile results the cache serves from.
 * **Key**: the BLAKE3 hash that names a compile in the store.
 * **Manifest**: the files and environment variables a compile read, kept so a repeat lookup needs no rustc run.
+* **Shadow dir**: `target/<profile>/.damasmus/deps`, a mirror of `deps/` made of hard links that the rustc runs DamasMus starts read in its place once a hit has restored a proc-macro.
 * **Remapped path**: a path rustc writes in a different form. DamasMus has the workspace written as `.` and the target dir as `target/<profile>`, so outputs match across checkouts.
 * **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
 * **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
@@ -187,6 +189,18 @@ A proc-macro or build tool can read files and environment variables rustc never 
 ```sh
 DAMASMUS_KEY_ENV=DATABASE_URL,SQLX_OFFLINE DAMASMUS_KEY_PATHS=.sqlx cargo build
 ```
+
+### Loading Restored Outputs
+
+A restored file is a new file, so none of its pages are cached and on macOS Gatekeeper scans a dylib the first time anything loads it. A hit reads each restored rlib once while restoring it. A restored proc-macro also gets a hard link to the store's copy in the shadow dir:
+
+```text
+target/debug/deps/libserde_derive-1f2e.dylib               private clone, the mtime Cargo checks
+target/debug/.damasmus/deps/libserde_derive-1f2e.dylib     hard link to the store's copy
+target/debug/.damasmus/deps/libserde-9a3b.rlib             hard link to deps/libserde-9a3b.rlib
+```
+
+Each rustc DamasMus starts, a miss or a binary passed through, gets its `-L dependency=` and `--extern` paths into `deps/` pointed at the shadow dir. The shadow dir is first brought in line with `deps/`, so a file rebuilt in `deps/` replaces the store link. The store's copy is scanned once, the first time any target dir loads it. A target dir that never restored a proc-macro has no shadow dir and rustc reads `deps/` as usual. Debug info of binaries built this way names the shadow dir, which lives as long as the target dir.
 
 ### Sharing Across Checkouts
 
