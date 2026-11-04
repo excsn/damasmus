@@ -8,7 +8,7 @@
 
 ## Performance Highlights
 
-Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. The DamasMus column was measured on 2026-11-04, the other two on 2026-11-03. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
+Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Build | No wrapper | sccache | DamasMus |
 |---|---|---|---|
