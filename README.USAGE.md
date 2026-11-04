@@ -131,7 +131,7 @@ damasmus install
 damasmus install --replace
 ```
 
-`install` sets `build.rustc-wrapper` in `$CARGO_HOME/config.toml` (`~/.cargo/config.toml` by default) to the full path of the running binary and leaves the rest of the file as written. When another wrapper is set it stops and names it. `--replace` replaces it and records it in the state dir for `uninstall`.
+`install` sets `build.rustc-wrapper` in `$CARGO_HOME/config.toml` (`~/.cargo/config.toml` by default) to the full path of the running binary and leaves the rest of the file as written. When another wrapper is set it stops and names it. `--replace` replaces it and records it in the state dir for `uninstall`. `install` also stops a running server, so the service or the next build starts it again on the installed binary.
 
 From a checkout, the script builds the release binary, copies it to `~/.local/bin/damasmus` and runs `damasmus install` with the same flags:
 

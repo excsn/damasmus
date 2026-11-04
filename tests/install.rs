@@ -60,6 +60,37 @@ fn exe() -> String {
 const SCCACHE: &str = "/opt/homebrew/bin/sccache";
 
 #[test]
+fn install_stops_a_running_server_so_it_restarts_on_the_new_binary() {
+  let f = fixture();
+  let mut server = Command::new(DAMASMUS)
+    .args(["server", "--idle-secs", "0"])
+    .env("HOME", &f.home)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .env("DAMASMUS_STORE", f.state.join("store"))
+    .spawn()
+    .unwrap();
+  let socket = f.state.join("server.sock");
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  while !socket.exists() && std::time::Instant::now() < deadline {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  }
+  assert!(socket.exists(), "the server did not start");
+
+  ok(damasmus(&f, &["install"]));
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  let mut exited = server.try_wait().unwrap();
+  while exited.is_none() && std::time::Instant::now() < deadline {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    exited = server.try_wait().unwrap();
+  }
+  if exited.is_none() {
+    let _ = damasmus(&f, &["server", "--stop"]);
+    let _ = server.wait();
+  }
+  assert!(exited.is_some(), "install left the old server running");
+}
+
+#[test]
 fn install_creates_the_cargo_config_when_there_is_none() {
   let f = fixture();
   ok(damasmus(&f, &["install"]));

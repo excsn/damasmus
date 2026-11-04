@@ -143,17 +143,18 @@ fn print_install_status(cargo_config: &std::path::Path, state_dir: &std::path::P
 }
 
 /// Asks a running server to stop and waits up to 2 s for its socket to go.
-fn stop_server(state_dir: &std::path::Path) {
+/// Stops the server answering on `state_dir`'s socket. False when none answered.
+fn stop_server(state_dir: &std::path::Path) -> bool {
   use damasmus::cache::client::Client;
   use damasmus::cache::protocol::Request;
-  if let Ok(client) = Client::connect(state_dir) {
-    let _ = client.request(&Request::Stop);
-    let socket = damasmus::cache::protocol::socket_path(state_dir);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while socket.exists() && Instant::now() < deadline {
-      std::thread::sleep(Duration::from_millis(20));
-    }
+  let Ok(client) = Client::connect(state_dir) else { return false };
+  let _ = client.request(&Request::Stop);
+  let socket = damasmus::cache::protocol::socket_path(state_dir);
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while socket.exists() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(20));
   }
+  true
 }
 
 fn print_errors(errors: &[damasmus::measure::ScanError]) {
@@ -357,8 +358,8 @@ async fn run(cli: Cli) -> Result<(), String> {
       if let Some(env) = std::env::var_os("RUSTC_WRAPPER").filter(|v| !v.is_empty()) {
         println!("note: RUSTC_WRAPPER={} is set in this shell and overrides the config", env.to_string_lossy());
       }
+      let stopped = stop_server(&state_dir);
       if server {
-        stop_server(&state_dir);
         match damasmus::service::register(&exe) {
           Ok(what) => println!("server: {what}"),
           Err(e) => {
@@ -367,6 +368,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("  builds still work: the wrapper starts a server on demand");
           }
         }
+      } else if stopped {
+        println!("server: stopped the running server; it starts again on this binary");
       }
     }
     Command::Uninstall => {
