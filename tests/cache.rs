@@ -259,6 +259,74 @@ fn a_crate_using_a_proc_macro_hits_in_a_second_target_dir() {
   assert!(!again.contains("Compiling"), "{again}");
 }
 
+/// [`proc_macro_fixture`] with `p2` also using `mac` itself, so p2's binary, which always
+/// compiles, loads the macro.
+fn proc_macro_user_fixture() -> Fixture {
+  let f = proc_macro_fixture();
+  write(
+    &f.root.join("p2/Cargo.toml"),
+    "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = { path = \"../shared\" }\nmac = { path = \"../mac\" }\n",
+  );
+  write(
+    &f.root.join("p2/src/main.rs"),
+    "fn main() { println!(\"{} {}\", shared::greeting(), mac::answer!()); }\n",
+  );
+  f
+}
+
+fn find_file(dir: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
+  for entry in fs::read_dir(dir).ok()?.flatten() {
+    let path = entry.path();
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if entry.file_type().unwrap().is_dir() {
+      if let Some(found) = find_file(&path, prefix, suffix) {
+        return Some(found);
+      }
+    } else if name.starts_with(prefix) && name.ends_with(suffix) {
+      return Some(path);
+    }
+  }
+  None
+}
+
+fn inode(path: &Path) -> u64 {
+  use std::os::unix::fs::MetadataExt;
+  fs::metadata(path).unwrap().ino()
+}
+
+#[test]
+fn rustc_loads_a_restored_proc_macro_through_the_store_copy() {
+  let f = proc_macro_user_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  assert_eq!(run_bin(&f, "p2"), "hello 42");
+
+  let suffix = format!(".{}", std::env::consts::DLL_EXTENSION);
+  let stored = find_file(&f.store, "libmac-", &suffix).expect("mac is stored");
+  let deps = output_named(&f.root.join("p2/target/debug/deps"), "libmac-", &suffix);
+  let shadow = output_named(&f.root.join("p2/target/debug/damasmus/deps"), "libmac-", &suffix);
+  assert_eq!(inode(&shadow), inode(&stored), "the shadow dir links the store's copy");
+  assert_ne!(inode(&deps), inode(&stored), "deps/ keeps a private file for Cargo's mtimes");
+
+  let again = ok(cargo(&f, "p2", &["build", "-v"]));
+  assert!(!again.contains("Compiling"), "{again}");
+}
+
+#[test]
+fn a_proc_macro_rebuilt_after_a_hit_is_the_one_rustc_loads() {
+  let f = proc_macro_user_fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  assert_eq!(run_bin(&f, "p2"), "hello 42");
+
+  write(
+    &f.root.join("mac/src/lib.rs"),
+    "use proc_macro::TokenStream;\n#[proc_macro]\npub fn answer(_: TokenStream) -> TokenStream { \"43u32\".parse().unwrap() }\n",
+  );
+  ok(cargo(&f, "p2", &["build"]));
+  assert_eq!(run_bin(&f, "p2"), "no 43");
+}
+
 /// `shared` includes a file its build script writes into `OUT_DIR`.
 fn out_dir_fixture() -> Fixture {
   let f = fixture();

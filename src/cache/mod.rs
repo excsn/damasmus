@@ -9,6 +9,7 @@ pub mod explain;
 pub mod incremental;
 pub mod key;
 pub mod protocol;
+pub mod shadow;
 pub mod stats;
 pub mod store;
 pub mod wrapper;

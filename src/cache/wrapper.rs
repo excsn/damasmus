@@ -71,7 +71,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let crate_name = inv.crate_name.clone().unwrap_or_else(|| "-".to_string());
   if let Some(reason) = inv.uncacheable() {
     stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, reason);
-    return exec(rustc, rustc_args);
+    return exec(rustc, &super::shadow::route(rustc_args));
   }
 
   let started = Instant::now();
@@ -124,7 +124,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .as_deref()
     .map(|root| super::incremental::Snapshot::take(root, &crate_name));
   let compile_started = std::time::SystemTime::now();
-  let (code, stdout, stderr) = match compile(rustc, &compile_args) {
+  let (code, stdout, stderr) = match compile(rustc, &super::shadow::route(&compile_args)) {
     Ok(result) => result,
     Err(e) => {
       let _ = writeln!(io::stderr(), "damasmus: could not run {}: {e}", rustc.to_string_lossy());
@@ -208,6 +208,12 @@ fn serve(ctx: &Context, key: &crate::measure::Digest, roots: &Roots, names: &[St
     Ok((stdout, stderr)) => {
       if let Some(root) = incremental {
         let _ = entry.restore_incremental(root);
+      }
+      let dylib = format!(".{}", std::env::consts::DLL_EXTENSION);
+      for name in names.iter().filter(|n| n.ends_with(&dylib)) {
+        if let Some(stored) = entry.plain(name) {
+          let _ = super::shadow::link_restored(&roots.out_dir, name, &stored);
+        }
       }
       let _ = io::stdout().write_all(&stdout);
       let _ = io::stderr().write_all(&stderr);

@@ -395,6 +395,14 @@ fn expand(packed: &Path, plain: &Path) -> io::Result<PathBuf> {
   result
 }
 
+/// Reads a restored file once so its pages are cached. A new clone starts with none. Reading
+/// it in large blocks costs a fraction of what the page faults of a later mmap do.
+fn warm(mut file: fs::File) {
+  use std::io::Read;
+  let mut buf = vec![0u8; 8 << 20];
+  while matches!(file.read(&mut buf), Ok(n) if n > 0) {}
+}
+
 /// [`unpack`] for every file under `src`, with compressed files losing their suffix. The
 /// listing is read whole first, since expanding adds files to `src` that a live listing returns.
 fn unpack_tree(src: &Path, dst: &Path) -> io::Result<()> {
@@ -531,8 +539,11 @@ impl Entry {
           fs::write(&temp, roots.from_token(&fs::read(&src)?))?;
         } else {
           unpack(&src, &temp)?;
-          let file = fs::File::options().write(true).open(&temp)?;
+          let file = fs::File::options().read(true).write(true).open(&temp)?;
           file.set_times(FileTimes::new().set_accessed(now).set_modified(now))?;
+          if name.ends_with(".rlib") {
+            warm(file);
+          }
         }
         fs::rename(&temp, &dest)
       })();
@@ -542,6 +553,12 @@ impl Entry {
       result?;
     }
     Ok(())
+  }
+
+  /// The entry's uncompressed copy of `name`, which a restore leaves behind.
+  pub fn plain(&self, name: &str) -> Option<PathBuf> {
+    let path = self.dir.join(name);
+    path.is_file().then_some(path)
   }
 
   pub fn stdout(&self, roots: &Roots) -> io::Result<Vec<u8>> {
