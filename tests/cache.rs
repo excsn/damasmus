@@ -295,6 +295,19 @@ fn inode(path: &Path) -> u64 {
 }
 
 #[test]
+fn a_binary_named_damasmus_builds_after_a_proc_macro_hit() {
+  let f = proc_macro_user_fixture();
+  write(
+    &f.root.join("p2/Cargo.toml"),
+    "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"damasmus\"\npath = \"src/main.rs\"\n\n[dependencies]\nshared = { path = \"../shared\" }\nmac = { path = \"../mac\" }\n",
+  );
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let out = Command::new(f.root.join("p2/target/debug/damasmus")).output().unwrap();
+  assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello 42");
+}
+
+#[test]
 fn rustc_loads_a_restored_proc_macro_through_the_store_copy() {
   let f = proc_macro_user_fixture();
   ok(cargo(&f, "p1", &["build"]));
@@ -304,7 +317,7 @@ fn rustc_loads_a_restored_proc_macro_through_the_store_copy() {
   let suffix = format!(".{}", std::env::consts::DLL_EXTENSION);
   let stored = find_file(&f.store, "libmac-", &suffix).expect("mac is stored");
   let deps = output_named(&f.root.join("p2/target/debug/deps"), "libmac-", &suffix);
-  let shadow = output_named(&f.root.join("p2/target/debug/damasmus/deps"), "libmac-", &suffix);
+  let shadow = output_named(&f.root.join("p2/target/debug/.damasmus/deps"), "libmac-", &suffix);
   assert_eq!(inode(&shadow), inode(&stored), "the shadow dir links the store's copy");
   assert_ne!(inode(&deps), inode(&stored), "deps/ keeps a private file for Cargo's mtimes");
 

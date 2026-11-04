@@ -15,9 +15,10 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// The shadow dir of a Cargo deps dir: `target/debug/damasmus/deps` for `target/debug/deps`.
+/// The shadow dir of a Cargo deps dir: `target/debug/.damasmus/deps` for `target/debug/deps`.
+/// Cargo puts binaries in `target/debug` by name and no Cargo target name starts with a dot.
 pub fn dir_for(deps: &Path) -> Option<PathBuf> {
-  Some(super::store::build_root(deps)?.join("damasmus").join("deps"))
+  Some(super::store::build_root(deps)?.join(".damasmus").join("deps"))
 }
 
 /// Where the shadow dir records, per file name, the `deps/` inode a store link stands for.
@@ -86,9 +87,17 @@ fn sync(deps: &Path, shadow: &Path) -> io::Result<()> {
       _ => {}
     }
   }
+  prune(deps, shadow, &present)
+}
+
+/// Removes the shadow entries whose `deps/` file is gone. `present` is the listing [`sync`]
+/// took, which a concurrent sync may already have outdated, so a name missing from it is
+/// checked again before its link goes.
+fn prune(deps: &Path, shadow: &Path, present: &HashSet<OsString>) -> io::Result<()> {
+  let records = records_for(shadow);
   for entry in fs::read_dir(shadow)? {
     let name = entry?.file_name();
-    if present.contains(&name) || name.as_encoded_bytes().starts_with(b".") {
+    if present.contains(&name) || name.as_encoded_bytes().starts_with(b".") || deps.join(&name).exists() {
       continue;
     }
     let _ = fs::remove_file(shadow.join(&name));
@@ -212,6 +221,17 @@ mod tests {
     route(&args);
     assert_eq!(ino(&shadow.join("libm-1.dylib")), ino(&deps.join("libm-1.dylib")), "a rebuilt file replaces the store link");
     assert_eq!(fs::read(shadow.join("libm-1.dylib")).unwrap(), b"m2");
+  }
+
+  #[test]
+  fn an_entry_whose_deps_file_appeared_after_the_listing_is_kept() {
+    let (_dir, deps) = deps_dir();
+    let shadow = dir_for(&deps).unwrap();
+    fs::create_dir_all(&shadow).unwrap();
+    fs::write(deps.join("libx-1.rmeta"), "x").unwrap();
+    fs::hard_link(deps.join("libx-1.rmeta"), shadow.join("libx-1.rmeta")).unwrap();
+    prune(&deps, &shadow, &HashSet::new()).unwrap();
+    assert!(shadow.join("libx-1.rmeta").exists(), "a listing taken before the file existed must not remove its link");
   }
 
   #[test]
