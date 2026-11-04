@@ -96,11 +96,13 @@ pub fn list_files(target: &Path) -> (Vec<FileEntry>, Vec<ScanError>) {
 }
 
 /// The category of a path relative to its target dir, from the first Cargo layout
-/// directory in it: `<profile>/deps`, `<triple>/<profile>/build` and so on.
+/// directory in it: `<profile>/deps`, `<triple>/<profile>/build` and so on. The cache's
+/// shadow dir under `<profile>/.damasmus` mirrors `deps/` with links and is not Cargo output.
 pub fn category(relative: &Path) -> Category {
   for component in relative.components() {
     if let Component::Normal(name) = component {
       match name.to_str() {
+        Some(".damasmus") => return Category::Other,
         Some("deps") => return Category::Deps,
         Some("build") => return Category::Build,
         Some("incremental") => return Category::Incremental,
@@ -149,6 +151,12 @@ mod tests {
     assert_eq!(category(Path::new("debug/.fingerprint/foo-1/lib-foo")), Category::Fingerprint);
     assert_eq!(category(Path::new("debug/libfoo.rlib")), Category::Other);
     assert_eq!(category(Path::new("CACHEDIR.TAG")), Category::Other);
+  }
+
+  #[test]
+  fn the_cache_shadow_dir_is_not_shareable() {
+    assert_eq!(category(Path::new("debug/.damasmus/deps/libfoo-0123456789abcdef.rlib")), Category::Other);
+    assert_eq!(category(Path::new("debug/.damasmus/restored/libfoo-0123456789abcdef.dylib")), Category::Other);
   }
 
   #[test]

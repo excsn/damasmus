@@ -29,7 +29,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 ## Core Concepts
 
 * **Target dir**: a directory holding Cargo's `CACHEDIR.TAG`. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`.
-* **Shareable file**: a file under `deps/` or `build/`. The same crate built the same way gives the same bytes in every target dir.
+* **Shareable file**: a file under `deps/` or `build/`, outside the shadow dir. The same crate built the same way gives the same bytes in every target dir.
 * **Clone**: a copy-on-write copy (APFS `clonefile`, Linux `FICLONE`) that shares its data blocks with the original until one of them is written.
 * **Swap**: replacing a duplicate file with a clone of the group's kept copy.
 * **Memo**: the record of each hashed file's length, mtime, inode and digest in the state dir. A rescan hashes only what changed.
