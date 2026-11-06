@@ -1,4 +1,5 @@
 use super::key::{Digests, Direct};
+use super::telemetry::Mode;
 use super::protocol::{Request, Response, failed_marker_path, from_hex, socket_path, socket_path_usable};
 use super::wrapper::Context;
 use crate::measure::Digest;
@@ -97,17 +98,24 @@ impl Digests for ServerDigests {
     if paths.is_empty() {
       return Vec::new();
     }
+    let started = std::time::Instant::now();
     let answer = self.client.request(&Request::Digest { paths: paths.to_vec() });
     match answer {
-      Ok(Response::Digests { digests }) if digests.len() == paths.len() => digests
-        .into_iter()
-        .zip(paths)
-        .map(|(digest, path)| match digest.as_deref().and_then(from_hex) {
-          Some(d) => Ok(d),
-          None => Direct.digest(path),
-        })
-        .collect(),
-      _ => paths.iter().map(|p| Direct.digest(p)).collect(),
+      Ok(Response::Digests { digests }) if digests.len() == paths.len() => {
+        super::telemetry::server_answered(paths.len(), started);
+        digests
+          .into_iter()
+          .zip(paths)
+          .map(|(digest, path)| match digest.as_deref().and_then(from_hex) {
+            Some(d) => Ok(d),
+            None => Direct.digest(path),
+          })
+          .collect()
+      }
+      answer => {
+        super::telemetry::server_failed(answer.as_ref().err(), started);
+        paths.iter().map(|p| Direct.digest(p)).collect()
+      }
     }
   }
 }
@@ -119,13 +127,13 @@ pub fn local_mode() -> bool {
 
 /// File digests for one invocation: from the server in server mode, hashed here in local
 /// mode or when no server can be reached.
-pub fn digests(ctx: &Context) -> Box<dyn Digests> {
+pub fn digests(ctx: &Context) -> (Box<dyn Digests>, Mode) {
   if local_mode() {
-    return Box::new(Direct);
+    return (Box::new(Direct), Mode::Local);
   }
   match Client::connect_or_start(&ctx.state_dir) {
-    Ok(client) => Box::new(ServerDigests { client }),
-    Err(_) => Box::new(Direct),
+    Ok(client) => (Box::new(ServerDigests { client }), Mode::Server),
+    Err(_) => (Box::new(Direct), Mode::Unreachable),
   }
 }
 
@@ -136,5 +144,40 @@ pub fn notify(ctx: &Context, _key: &Digest, hit: bool) {
   }
   if let Ok(client) = Client::connect(&ctx.state_dir) {
     let _ = client.request(&Request::Outcome { hit });
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::cache::telemetry::{Phases, Row};
+
+  fn counters() -> Row {
+    Row::now('H', "-", Mode::Server, Duration::ZERO, Phases::default())
+  }
+
+  #[test]
+  fn a_request_the_server_never_answers_is_hashed_here_and_counted_as_a_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("s");
+    std::fs::create_dir_all(&state).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&state)).unwrap();
+    std::thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      std::thread::sleep(REQUEST_TIMEOUT * 2);
+      drop(stream);
+    });
+    let file = dir.path().join("input.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let digests = ServerDigests { client: Client::connect(&state).unwrap() };
+
+    let before = counters();
+    let got = digests.digest_many(std::slice::from_ref(&file));
+    let after = counters();
+
+    assert_eq!((after.fallbacks - before.fallbacks, after.timeouts - before.timeouts), (1, 1));
+    assert_eq!(after.direct_paths - before.direct_paths, 1);
+    assert_eq!(after.server_paths, before.server_paths, "nothing the server answered");
+    assert_eq!(got[0].as_ref().unwrap(), &Direct.digest(&file).unwrap());
   }
 }

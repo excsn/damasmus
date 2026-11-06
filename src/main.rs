@@ -91,6 +91,21 @@ enum CacheCommand {
     #[arg(long)]
     bytes: bool,
   },
+  /// Where wrapped invocations spent their time: each phase, the digest traffic and the requests the server did not answer.
+  Telemetry {
+    /// Only invocations that ended in the last this many minutes.
+    #[arg(long)]
+    since_minutes: Option<u64>,
+    /// Only invocations of this crate.
+    #[arg(long = "crate")]
+    crate_name: Option<String>,
+    /// How many of the slowest invocations to list.
+    #[arg(long, default_value_t = 10)]
+    slowest: usize,
+    /// Empty the telemetry log after printing it.
+    #[arg(long)]
+    reset: bool,
+  },
   /// Which key inputs changed between a crate's newest miss and the closest earlier one.
   Explain {
     /// The crate or package name.
@@ -296,6 +311,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             damasmus::cache::stats::clear(&config.state_dir()).map_err(|e| e.to_string())?;
           }
         }
+        CacheCommand::Telemetry { since_minutes, crate_name, slowest, reset } => {
+          use damasmus::cache::telemetry;
+          let rows = telemetry::rows(&config.state_dir()).map_err(|e| e.to_string())?;
+          let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+          let filter = telemetry::Filter { since: since_minutes.map(|m| now.saturating_sub(m * 60)), crate_name };
+          print_telemetry(&telemetry::summary(&rows, &filter, slowest));
+          if reset {
+            telemetry::clear(&config.state_dir()).map_err(|e| e.to_string())?;
+          }
+        }
         CacheCommand::Explain { name } => {
           let explained = damasmus::cache::explain::explain(&config.state_dir(), &name).map_err(|e| e.to_string())?;
           if explained.is_empty() {
@@ -434,6 +459,48 @@ fn main() -> ExitCode {
     Err(e) => {
       eprintln!("damasmus: {e}");
       ExitCode::FAILURE
+    }
+  }
+}
+
+fn print_telemetry(s: &damasmus::cache::telemetry::Summary) {
+  use damasmus::cache::telemetry::Spread;
+  let ms = |d: std::time::Duration| d.as_millis();
+  let line = |name: &str, spread: &Spread| {
+    println!("{name:<9} total {:>9} ms  p50 {:>7} ms  p95 {:>7} ms  max {:>7} ms", ms(spread.total), ms(spread.p50), ms(spread.p95), ms(spread.max));
+  };
+  println!("Invocations: {} ({} hits, {} misses, {} passed through)", s.invocations, s.hits, s.misses, s.passed_through);
+  if s.unreachable > 0 {
+    println!("Server unreachable: {}", s.unreachable);
+  }
+  line("total", &s.total);
+  line("key", &s.key);
+  line("lookup", &s.lookup);
+  line("lock", &s.lock);
+  line("compile", &s.compile);
+  line("store", &s.store);
+  println!("Server digests: {} requests for {} paths", s.server_requests, s.server_paths);
+  line("server", &s.server);
+  println!("Not answered by the server: {} ({} timed out)", s.fallbacks, s.timeouts);
+  println!("Hashed here: {} paths", s.direct_paths);
+  line("hashing", &s.direct);
+  if !s.slowest.is_empty() {
+    println!("Slowest:");
+    for r in &s.slowest {
+      println!(
+        "  {:>8} ms {} {} key {} lookup {} lock {} compile {} store {} fallbacks {} hashed here {} in {} ms",
+        ms(r.total),
+        r.outcome,
+        r.crate_name,
+        ms(r.phases.key),
+        ms(r.phases.lookup),
+        ms(r.phases.lock),
+        ms(r.phases.compile),
+        ms(r.phases.store),
+        r.fallbacks,
+        r.direct_paths,
+        ms(r.direct)
+      );
     }
   }
 }

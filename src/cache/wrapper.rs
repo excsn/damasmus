@@ -1,6 +1,7 @@
 use super::args::Invocation;
 use super::key::{self, Digests};
 use super::stats::{self, Event};
+use super::telemetry::{self, Mode, Phases, Row};
 use super::store::{Roots, Store};
 use crate::config::Config;
 
@@ -10,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The first arguments that mean a damasmus command rather than a compiler.
 const COMMANDS: &[&str] = &["measure", "dedup", "prune", "cache", "server", "install", "uninstall", "help"];
@@ -71,11 +72,15 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let crate_name = inv.crate_name.clone().unwrap_or_else(|| "-".to_string());
   if let Some(reason) = inv.uncacheable() {
     stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, reason);
+    let mode = if super::client::local_mode() { Mode::Local } else { Mode::Server };
+    telemetry::record(&ctx.state_dir, &Row::now('P', &crate_name, mode, Duration::ZERO, Phases::default()));
     return exec(rustc, &super::shadow::route(rustc_args));
   }
 
   let started = Instant::now();
-  let digests: Box<dyn Digests> = super::client::digests(&ctx);
+  let mut phases = Phases::default();
+  let (digests, mode): (Box<dyn Digests>, Mode) = super::client::digests(&ctx);
+  let finish = |outcome: char, phases: Phases| telemetry::record(&ctx.state_dir, &Row::now(outcome, &crate_name, mode, started.elapsed(), phases));
   let out_dir = inv.out_dir.clone().expect("cacheable invocations have an out-dir");
   let names = inv.output_names();
   let cwd = match std::env::current_dir() {
@@ -91,11 +96,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
   };
   let compile_args = compile_args(rustc_args, &inv, &roots);
 
+  let keying = Instant::now();
   let prepared = prepare(&ctx, Path::new(rustc), rustc_args, &inv, &cwd, &roots, digests.as_ref());
+  phases.key = keying.elapsed();
   let (base, manifest) = match prepared {
     Ok(prepared) => prepared,
     Err(e) => {
       stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("key: {e}"));
+      finish('P', phases);
       return exec(rustc, rustc_args);
     }
   };
@@ -105,16 +113,26 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let (key, _) = key::finish(&base, &cwd, &roots, &key::from_manifest(files, env), digests.as_ref()).ok()?;
     serve(&ctx, &key, &roots, &names, inv.incremental.as_deref()).then_some(key)
   };
-  if let Some(key) = lookup() {
+  let looking = Instant::now();
+  let found = lookup();
+  phases.lookup = looking.elapsed();
+  if let Some(key) = found {
     stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "direct");
+    finish('H', phases);
     super::client::notify(&ctx, &key, true);
     return 0;
   }
   // Held until this process exits, so a concurrent compile of the same crate waits for this
   // one's entry instead of compiling it too.
+  let waiting = Instant::now();
   let _in_flight = ctx.store.lock(&manifest).ok();
-  if let Some(key) = lookup() {
+  phases.lock = waiting.elapsed();
+  let looking = Instant::now();
+  let found = lookup();
+  phases.lookup += looking.elapsed();
+  if let Some(key) = found {
     stats::record(&ctx.state_dir, Event::Hit, &crate_name, started.elapsed().as_millis(), "after waiting");
+    finish('H', phases);
     super::client::notify(&ctx, &key, true);
     return 0;
   }
@@ -124,7 +142,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .as_deref()
     .map(|root| super::incremental::Snapshot::take(root, &crate_name));
   let compile_started = std::time::SystemTime::now();
-  let (code, stdout, stderr) = match compile(rustc, &super::shadow::route(&compile_args)) {
+  let compiling = Instant::now();
+  let compiled = compile(rustc, &super::shadow::route(&compile_args));
+  phases.compile = compiling.elapsed();
+  let (code, stdout, stderr) = match compiled {
     Ok(result) => result,
     Err(e) => {
       let _ = writeln!(io::stderr(), "damasmus: could not run {}: {e}", rustc.to_string_lossy());
@@ -134,6 +155,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let millis = started.elapsed().as_millis();
   if code != 0 {
     stats::record(&ctx.state_dir, Event::Failed, &crate_name, millis, "");
+    finish('F', phases);
     return code;
   }
 
@@ -144,7 +166,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     started: compile_started,
     session: session.as_ref(),
   };
-  let detail = match store_compile(&ctx, &inv, &base, &cwd, &manifest, &roots, &names, &compiled, digests.as_ref()) {
+  let storing = Instant::now();
+  let stored = store_compile(&ctx, &inv, &base, &cwd, &manifest, &roots, &names, &compiled, digests.as_ref());
+  phases.store = storing.elapsed();
+  let detail = match stored {
     Ok(Some(key)) => {
       super::client::notify(&ctx, &key, false);
       String::new()
@@ -153,6 +178,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Err(e) => format!("not stored: {e}"),
   };
   stats::record(&ctx.state_dir, Event::Miss, &crate_name, millis, &detail);
+  finish('M', phases);
   0
 }
 

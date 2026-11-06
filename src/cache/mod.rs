@@ -12,4 +12,5 @@ pub mod protocol;
 pub mod shadow;
 pub mod stats;
 pub mod store;
+pub mod telemetry;
 pub mod wrapper;

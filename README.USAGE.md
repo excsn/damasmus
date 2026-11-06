@@ -20,6 +20,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [Loading Restored Outputs](#loading-restored-outputs)
   * [Sharing Across Checkouts](#sharing-across-checkouts)
   * [Reading Cache Stats](#reading-cache-stats)
+  * [Finding Where a Build's Time Went](#finding-where-a-builds-time-went)
   * [Explaining a Miss](#explaining-a-miss)
   * [Keeping the Store Small](#keeping-the-store-small)
 * [Running the Server](#running-the-server)
@@ -43,7 +44,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 * **Remapped path**: a path rustc writes in a different form. DamasMus has the workspace written as `.` and the target dir as `target/<profile>`, so outputs match across checkouts.
 * **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
 * **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
-* **State dir**: memo, journal, stats log, server socket and lock. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
+* **State dir**: memo, journal, stats log, telemetry log, server socket and lock. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
 
 ## Quick Start
 
@@ -227,6 +228,34 @@ damasmus cache stats --bytes
 ```
 
 Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir. On macOS it also prints how much of the store no target dir shares, which is what deleting the store would free: a stored file is a clone of the build's own and costs nothing extra until one side is replaced. `--bytes` prints sizes in bytes.
+
+### Finding Where a Build's Time Went
+
+```sh
+damasmus cache telemetry
+damasmus cache telemetry --since-minutes 30 --slowest 20
+damasmus cache telemetry --crate snapfire_fsr_lower
+damasmus cache telemetry --reset
+```
+
+```text
+Invocations: 1039 (803 hits, 7 misses, 229 passed through)
+total     total     23667 ms  p50       3 ms  p95      30 ms  max    7252 ms
+key       total      4071 ms  p50       0 ms  p95      19 ms  max     207 ms
+lookup    total      3388 ms  p50       1 ms  p95      11 ms  max     151 ms
+lock      total         4 ms  p50       0 ms  p95       0 ms  max       4 ms
+compile   total     15742 ms  p50       0 ms  p95       0 ms  max    7185 ms
+store     total        87 ms  p50       0 ms  p95       0 ms  max      67 ms
+Server digests: 1354 requests for 13433 paths
+server    total      5422 ms  p50       1 ms  p95      21 ms  max     207 ms
+Not answered by the server: 0 (0 timed out)
+Hashed here: 0 paths
+hashing   total         0 ms  p50       0 ms  p95       0 ms  max       0 ms
+Slowest:
+      7252 ms M snapfire_fsr_cli key 34 lookup 1 lock 4 compile 7185 store 16 fallbacks 0 hashed here 0 in 0 ms
+```
+
+Every wrapped rustc run appends one line to `telemetry.log` in the state dir. `telemetry` sums those lines. Each run's time is split into computing the key, looking it up in the store, waiting on another wrapper building the same crate, running rustc and storing the result. The server lines count the digest requests the server answered. "Not answered by the server" counts requests that failed or timed out, whose files the wrapper then hashed itself. "Hashed here" is what that hashing cost. The slowest runs are listed with their outcome: `H` hit, `M` miss, `F` failed compile, `P` passed through. `--since-minutes` and `--crate` narrow what is summed, `--slowest` sets how many runs are listed (10 by default) and `--reset` empties the log after printing.
 
 ### Explaining a Miss
 

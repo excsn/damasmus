@@ -128,6 +128,26 @@ fn a_second_project_gets_the_shared_crate_from_the_cache() {
 }
 
 #[test]
+fn telemetry_lists_every_wrapped_invocation_with_where_its_time_went() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let out = Command::new(DAMASMUS)
+    .args(["cache", "telemetry", "--crate", "shared"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  let text = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(text.contains("Invocations: 2 (1 hits, 1 misses, 0 passed through)"), "{text}");
+  assert!(text.contains("Not answered by the server: 0 (0 timed out)"), "local mode asks no server: {text}");
+  let hashed: u64 = text.lines().find_map(|l| l.strip_prefix("Hashed here: ")).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+  assert!(hashed > 0, "local mode hashes its own inputs: {text}");
+  assert!(text.lines().any(|l| l.trim_start().starts_with("compile") && !l.contains("total         0 ms")), "the miss compiled: {text}");
+}
+
+#[test]
 fn a_build_from_the_cache_is_fresh_on_the_next_build() {
   let f = fixture();
   ok(cargo(&f, "p1", &["build"]));

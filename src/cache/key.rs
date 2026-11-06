@@ -37,8 +37,10 @@ pub struct Direct;
 
 impl Digests for Direct {
   fn digest(&self, path: &Path) -> io::Result<Digest> {
+    let started = std::time::Instant::now();
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(std::fs::File::open(path)?)?;
+    super::telemetry::hashed_here(started);
     Ok(*hasher.finalize().as_bytes())
   }
 }
