@@ -28,11 +28,7 @@ fn record(kind: u8, path: &Path) -> Vec<u8> {
 
 impl Journal {
   pub fn open(state_dir: &Path) -> io::Result<Self> {
-    let options = WalOptions {
-      root_path: state_dir.join("journal"),
-      sync_mode: SyncMode::Strict,
-      ..WalOptions::default()
-    };
+    let options = WalOptions::new(state_dir.join("journal")).sync_mode(SyncMode::Strict);
     std::fs::create_dir_all(&options.root_path)?;
     Ok(Self {
       wal: Wal::new(options).map_err(to_io)?,

@@ -24,7 +24,7 @@ fibre = { version = "0.6", default-features = false }
 fibre_cache = "0.4"
 fibre_logging = "0.5"
 fst_incremental = "1.1"
-ironwal = "0.6"
+ironwal = "0.7"
 libc = "0.2"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }

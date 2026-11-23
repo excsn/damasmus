@@ -782,9 +782,9 @@ dependencies = [
 
 [[package]]
 name = "ironwal"
-version = "0.6.9"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbe4cfdd8ccaf8c05e18a5adfd6f060d9ecb504b436441d29bf40e9b45588184"
+checksum = "4312264b5c558e7b36ac158d91f35ad008ca45852ab57d9089c091cf397d49b6"
 dependencies = [
  "byteorder",
  "bytes",
