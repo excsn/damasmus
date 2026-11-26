@@ -119,7 +119,7 @@ impl<J: Send + 'static, R: Send + 'static> Service<J, R> {
 
   /// Runs `job` on a worker. `None` when the workers are gone.
   pub async fn call(&self, job: J) -> Option<R> {
-    let (reply, answer) = fibre::oneshot::oneshot();
+    let (reply, mut answer) = fibre::oneshot::oneshot();
     self.jobs.send((job, reply)).await.ok()?;
     answer.recv().await.ok()
   }
