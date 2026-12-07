@@ -23,5 +23,6 @@ pub mod report;
 pub mod server;
 pub mod service;
 pub mod space;
+pub mod targets;
 pub mod units;
 mod walk;

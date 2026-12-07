@@ -281,6 +281,48 @@ mod pruning {
   }
 
   #[tokio::test(flavor = "multi_thread")]
+  async fn the_server_prunes_the_target_dirs_builds_recorded_with_no_roots_configured() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let object = stale_object(&root.join("elsewhere"), "x-0123456789abcdef.1cgu.1old.rcgu.o");
+    let records = state.join("targets");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join("built-in"), root.join("elsewhere/p/target").as_os_str().as_bytes()).unwrap();
+    fs::write(records.join("removed-since"), root.join("removed/target").as_os_str().as_bytes()).unwrap();
+    fs::create_dir_all(root.join("moved/target/notes")).unwrap();
+    fs::write(records.join("moved-since"), root.join("moved/target").as_os_str().as_bytes()).unwrap();
+
+    let mut without_roots = options(&root, Duration::from_millis(100));
+    without_roots.prune.as_mut().unwrap().roots.clear();
+    let server = tokio::spawn(serve(without_roots));
+    assert!(gone_within(&object, Duration::from_secs(15)).await, "no prune reached the recorded target dir");
+    assert!(gone_within(&records.join("removed-since"), Duration::from_secs(5)).await, "the record of a target dir that is gone stays");
+    assert!(gone_within(&records.join("moved-since"), Duration::from_secs(5)).await, "the record of a path that is no longer a target dir stays");
+    assert!(records.join("built-in").exists());
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_server_with_no_target_dir_to_prune_counts_no_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let mut nothing_known = options(&root, Duration::from_millis(100));
+    nothing_known.prune.as_mut().unwrap().roots.clear();
+
+    let server = tokio::spawn(serve(nothing_known));
+    stats(&state).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let counted = stats(&state).await;
+    assert_eq!((counted.prunes, counted.last_prune_secs_ago), (0, None), "{counted:?}");
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
   async fn a_server_without_a_schedule_prunes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

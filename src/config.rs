@@ -41,8 +41,8 @@ pub struct DedupConfig {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PruneConfig {
   pub older_than_days: u64,
-  /// The server prunes `roots` once this many minutes have passed since it last did. 0 turns
-  /// that off.
+  /// The server prunes the target dirs builds ran in and those under `roots` once this many
+  /// minutes have passed since it last did. 0 turns that off.
   pub every_mins: u64,
 }
 
@@ -163,10 +163,9 @@ impl Config {
     Duration::from_secs(self.prune.older_than_days * 24 * 3600)
   }
 
-  /// How often the server prunes `roots`. `None` when it should not: no roots or
-  /// `prune.everyMins` 0.
+  /// How often the server prunes target dirs. `None` when `prune.everyMins` is 0.
   pub fn prune_every(&self) -> Option<Duration> {
-    (!self.roots.is_empty() && self.prune.every_mins > 0).then(|| Duration::from_secs(self.prune.every_mins.saturating_mul(60)))
+    (self.prune.every_mins > 0).then(|| Duration::from_secs(self.prune.every_mins.saturating_mul(60)))
   }
 
   pub fn compress_after(&self) -> Duration {
@@ -228,6 +227,12 @@ mod tests {
     assert_eq!(config.cache.key_env, vec!["DATABASE_URL"]);
     assert_eq!(config.cache.key_paths, vec!["schema"]);
     assert_eq!(config.cache.compress_after_hours, 2);
+  }
+
+  #[test]
+  fn the_prune_schedule_needs_no_roots_and_is_off_at_zero() {
+    assert_eq!(read("threads: 2\n").unwrap().prune_every(), Some(Duration::from_secs(3600)));
+    assert_eq!(read("roots: [/r]\nprune:\n  everyMins: 0\n").unwrap().prune_every(), None);
   }
 
   #[test]

@@ -866,3 +866,17 @@ fn a_variable_holding_a_newline_and_a_backslash_hits_in_a_second_target_dir() {
   let (hits, misses, _) = stats(&f);
   assert_eq!((hits, misses), (1, 1), "the value rustc recorded and the value in the environment are one value");
 }
+
+#[test]
+fn every_target_dir_a_build_runs_in_is_recorded_once() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p1", &["build"]));
+  ok(cargo(&f, "p2", &["build"]));
+  let mut recorded: Vec<PathBuf> = fs::read_dir(f.state.join("targets"))
+    .unwrap()
+    .map(|record| PathBuf::from(fs::read_to_string(record.unwrap().path()).unwrap()))
+    .collect();
+  recorded.sort();
+  assert_eq!(recorded, vec![f.root.join("p1/target"), f.root.join("p2/target")]);
+}

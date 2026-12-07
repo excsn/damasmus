@@ -25,11 +25,12 @@ pub struct ServerOptions {
   /// The server exits after this long without a request.
   pub idle: Duration,
   pub gc_every: Duration,
-  /// The target dirs the server prunes by itself. `None` prunes nothing.
+  /// When the server prunes target dirs by itself. `None` never.
   pub prune: Option<PruneSchedule>,
 }
 
-/// What the server prunes by itself and how often.
+/// What the server prunes by itself and how often: the target dirs builds have recorded in
+/// the state dir, plus the ones under `roots`.
 #[derive(Debug, Clone)]
 pub struct PruneSchedule {
   pub roots: Vec<PathBuf>,
@@ -52,13 +53,19 @@ fn since_last_prune(state_dir: &Path) -> Option<Duration> {
   SystemTime::now().duration_since(finished).ok()
 }
 
-/// Prunes the schedule's roots if a prune is due. `None` when none was due.
+/// Prunes the recorded target dirs and the schedule's roots if a prune is due. `None` when
+/// none was due or there is nothing to prune yet.
 async fn scheduled_prune(state_dir: PathBuf, schedule: PruneSchedule, threads: usize) -> Option<io::Result<crate::prune::PruneReport>> {
   if since_last_prune(&state_dir).is_some_and(|since| since < schedule.every) {
     return None;
   }
+  let mut roots = schedule.roots;
+  roots.extend(crate::targets::known(&state_dir));
+  if roots.is_empty() {
+    return None;
+  }
   let options = crate::prune::PruneOptions {
-    roots: schedule.roots,
+    roots,
     threads,
     older_than: schedule.older_than,
     dry_run: false,

@@ -41,8 +41,8 @@ enum Command {
     #[command(subcommand)]
     command: CacheCommand,
   },
-  /// The cache server: holds file digests in memory, runs store GC and prunes the configured
-  /// roots. Wrappers start it on their own; this runs it in the foreground.
+  /// The cache server: holds file digests in memory, runs store GC and prunes the target
+  /// dirs builds ran in. Wrappers start it on their own; this runs it in the foreground.
   Server {
     /// Stop the running server.
     #[arg(long)]

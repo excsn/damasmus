@@ -35,7 +35,7 @@ pub struct ServerStats {
   pub digests_from_memo: u64,
   pub digests_hashed: u64,
   pub memo_entries: u64,
-  /// Prunes of the configured roots this server has run.
+  /// Scheduled prunes this server has run.
   pub prunes: u64,
   /// Bytes those prunes freed.
   pub pruned_bytes: u64,

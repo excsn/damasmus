@@ -69,6 +69,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Err(_) => return exec(rustc, rustc_args),
   };
   let inv = Invocation::parse(rustc_args);
+  if let Some(target) = inv.out_dir.as_deref().and_then(crate::targets::of_out_dir) {
+    crate::targets::record(&ctx.state_dir, &target);
+  }
   let crate_name = inv.crate_name.clone().unwrap_or_else(|| "-".to_string());
   if let Some(reason) = inv.uncacheable() {
     stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, reason);
