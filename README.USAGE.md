@@ -13,7 +13,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [What a Swap Skips](#what-a-swap-skips)
 * [Pruning Target Dirs](#pruning-target-dirs)
   * [Removing Incremental State](#removing-incremental-state)
-  * [Removing Units Nothing Needs](#removing-units-nothing-needs)
+  * [Removing Replaced Units](#removing-replaced-units)
   * [Removing Object Files](#removing-object-files)
   * [Pruning Beside a Build](#pruning-beside-a-build)
   * [Pruning on a Schedule](#pruning-on-a-schedule)
@@ -72,7 +72,7 @@ damasmus cache stats
 
 ## Configuring DamasMus
 
-Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Directories on the command line replace `roots`. `measure` and `prune` with no directories work on `roots` and on every target dir a build has run in, so they need no config. With none of either they work on the current directory and say so. `dedup` works on the directories it is given or on `roots`.
+Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Directories on the command line replace `roots`. `measure`, `dedup` and `prune` with no directories work on `roots` and on every target dir a build has run in, so they need no config. With none of either they work on the current directory and say so.
 
 ```yaml
 roots: [~/excsn, ~/projects]
@@ -141,7 +141,7 @@ A dry run on one target dir, 10 GiB after five hours of edits and rebuilds:
 ```text
 Would remove 0 incremental units not rebuilt in 14 days, 0 B
 Kept 42 units
-Would remove 0 units no compile in 14 days needed, 0 B
+Would remove 0 replaced units no compile in 14 days needed, 0 B
 Would remove 7033 object files no debug map names, 293.0 MiB
 Would remove 9435 leftover links in .damasmus, 1.6 GiB
 Errors: 0
@@ -153,17 +153,23 @@ Errors: 0
 
 An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
 
-### Removing Units Nothing Needs
+### Removing Replaced Units
 
-A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against. A unit stays when it was compiled within the limit or when a unit that was depends on it. Every other unit goes, with its records, its files in `deps/` and `examples/` and its directory in `build/`.
+A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against. A unit goes when both of these hold:
+
+* A later compile replaced it: the same package and target were compiled again in the same profile dir, under another hash.
+* No compile within the limit needed it: it was not compiled in that time and nothing compiled in that time depends on it.
+
+It goes with its records, its files in `deps/` and `examples/` and its directory in `build/`.
 
 ```text
-.fingerprint/leaf-aaaa…      compiled today, needs mid-bbbb…      kept
-.fingerprint/mid-bbbb…       compiled a month ago                 kept: leaf needs it
-.fingerprint/mid-eeee…       compiled a month ago, old features   removed
+.fingerprint/leaf-aaaa…      compiled today, needs mid-bbbb…          kept
+.fingerprint/mid-bbbb…       compiled a month ago                     kept: leaf needs it
+.fingerprint/mid-eeee…       compiled before that, old features       removed: mid-bbbb replaced it
+.fingerprint/tool-9999…      compiled two months ago, nothing newer   kept: nothing replaced it
 ```
 
-A test target nobody has rebuilt within the limit goes as well, even when its library is still in use. It relinks the next time it is asked for. Files in `deps/` that have no record in `.fingerprint/` are left alone.
+A unit nothing replaced stays however old it is, since removing it would only make Cargo build it again. Files in `deps/` that have no record in `.fingerprint/` are left alone.
 
 ### Removing Object Files
 
@@ -183,7 +189,7 @@ The same pass removes what the shadow dir holds for no use: links to files that 
 Skipped: 1 target dirs with a build running, 1 whose last build stopped halfway
 ```
 
-After a build that stopped halfway, on a compile error for example, Cargo's records name dependencies that have been replaced since. What each unit needs is then not known, so that target dir's units are left alone until a build completes. Its object files are still pruned.
+After a build that stopped halfway, on a compile error for example, Cargo's records name a dependency by a fingerprint it no longer has. `prune` then goes by the dependency's name and keeps every unit of that name. A target dir is only counted as stopped halfway when no unit has that name, which a renamed dependency can cause. Its units are then left alone until a build completes. Its object files are still pruned.
 
 ### Pruning on a Schedule
 
