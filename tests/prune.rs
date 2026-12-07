@@ -283,3 +283,87 @@ async fn incremental_state_in_a_target_dir_a_build_holds_is_left_alone() {
   assert_eq!((free.busy_targets, free.removed_units), (0, 1), "{free:?}");
   assert!(!old.exists());
 }
+
+mod from_the_command_line {
+  use super::*;
+  use std::os::unix::ffi::OsStrExt;
+  use std::path::PathBuf;
+  use std::process::{Command, Output};
+
+  const DAMASMUS: &str = env!("CARGO_BIN_EXE_damasmus");
+
+  /// Runs damasmus with no config file and `state` as its state dir.
+  fn damasmus(state: &Path, args: &[&str]) -> Output {
+    Command::new(DAMASMUS)
+      .args(args)
+      .env("DAMASMUS_CONFIG", state.join("no-config.yaml"))
+      .env("DAMASMUS_STATE_DIR", state)
+      .env("DAMASMUS_STORE", state.join("store"))
+      .output()
+      .unwrap()
+  }
+
+  /// A target dir holding one object file no debug map names, recorded in `state` as a build
+  /// records it, beside the record of a target dir that is gone. Returns the object file.
+  fn recorded_target(root: &Path, state: &Path) -> PathBuf {
+    let target = root.join("p/target");
+    write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+    let object = target.join("debug/deps/x-0123456789abcdef.1cgu.1old.rcgu.o");
+    write(&object, &[0xcf, 0xfa, 0xed, 0xfe]);
+    write(&state.join("targets/built-in"), target.as_os_str().as_bytes());
+    write(&state.join("targets/removed-since"), root.join("gone/target").as_os_str().as_bytes());
+    object
+  }
+
+  fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+  }
+
+  #[test]
+  fn prune_without_directories_covers_the_target_dirs_builds_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let object = recorded_target(&root, &state);
+
+    let planned = damasmus(&state, &["prune", "--dry-run"]);
+    assert!(planned.status.success(), "{}", text(&planned.stderr));
+    assert!(text(&planned.stdout).contains("Would remove 1 object files"), "{}", text(&planned.stdout));
+    assert!(object.exists());
+    assert!(state.join("targets/removed-since").exists(), "a dry run writes nothing");
+
+    let done = damasmus(&state, &["prune"]);
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert!(!object.exists());
+  }
+
+  #[test]
+  fn measure_without_directories_covers_the_target_dirs_builds_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    recorded_target(&root, &state);
+
+    let measured = damasmus(&state, &["measure"]);
+    assert!(measured.status.success(), "{}", text(&measured.stderr));
+    assert!(text(&measured.stdout).contains("- Target dirs: 1\n"), "{}", text(&measured.stdout));
+    assert!(state.join("targets/removed-since").exists(), "measure only reads");
+  }
+
+  #[test]
+  fn a_command_with_no_directory_to_work_on_says_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    for command in ["prune", "measure"] {
+      let refused = damasmus(&state, &[command]);
+      assert!(!refused.status.success(), "{command}");
+      assert!(text(&refused.stderr).contains("no build has run through damasmus"), "{command}: {}", text(&refused.stderr));
+    }
+
+    recorded_target(&root, &state);
+    let dedup = damasmus(&state, &["dedup", "--dry-run"]);
+    assert!(!dedup.status.success());
+    assert!(text(&dedup.stderr).contains("no roots given"), "dedup works on the directories it is given or on roots: {}", text(&dedup.stderr));
+  }
+}

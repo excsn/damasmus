@@ -20,7 +20,8 @@ enum Command {
   /// Report where the bytes in every Cargo target dir under ROOTS go and how many are exact
   /// duplicates. Reads only.
   Measure {
-    /// Directories to search. Defaults to `roots` from the config.
+    /// Directories to search. Defaults to `roots` from the config and the target dirs builds
+    /// have run in.
     roots: Vec<PathBuf>,
   },
   /// Replace exact duplicates in deps/ and build/ with copy-on-write clones of one copy.
@@ -72,6 +73,8 @@ enum Command {
   /// Remove what no recent build used: incremental state of crates not rebuilt lately, units
   /// nothing compiled lately needs and object files no debug map names.
   Prune {
+    /// Directories to search. Defaults to `roots` from the config and the target dirs builds
+    /// have run in.
     roots: Vec<PathBuf>,
     #[arg(long)]
     dry_run: bool,
@@ -128,6 +131,23 @@ fn roots(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
   if roots.is_empty() {
     return Err(format!(
       "no roots given and none in {}",
+      damasmus::config::config_path().display()
+    ));
+  }
+  Ok(roots)
+}
+
+/// The directories a command that needs none named works on: the ones given, else `roots`
+/// from the config with every target dir a build has recorded.
+fn roots_or_recorded(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
+  if !given.is_empty() {
+    return Ok(given);
+  }
+  let mut roots = config.roots();
+  roots.extend(damasmus::targets::listed(&config.state_dir()));
+  if roots.is_empty() {
+    return Err(format!(
+      "no directories given, no roots in {} and no build has run through damasmus yet",
       damasmus::config::config_path().display()
     ));
   }
@@ -192,7 +212,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
   match cli.command {
     Command::Measure { roots: given } => {
-      let roots = roots(given, &config)?;
+      let roots = roots_or_recorded(given, &config)?;
       let memo = damasmus::memo::Memo::load(&config.state_dir()).ok();
       let m = damasmus::measure::measure_with_memo(&roots, threads, memo.as_ref())
         .await
@@ -438,7 +458,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     } => {
       let older_than = older_than_days.map_or_else(|| config.prune_older_than(), |d| Duration::from_secs(d * 24 * 3600));
       let options = damasmus::prune::PruneOptions {
-        roots: roots(given, &config)?,
+        roots: roots_or_recorded(given, &config)?,
         threads,
         older_than,
         dry_run,

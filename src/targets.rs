@@ -34,10 +34,8 @@ pub fn record(state_dir: &Path, target: &Path) {
   }
 }
 
-/// The recorded target dirs that are still there, sorted. A record whose path is gone or no
-/// longer holds Cargo's tag is removed: the directory was deleted or moved. A build in its
-/// new place records it again.
-pub fn known(state_dir: &Path) -> Vec<PathBuf> {
+/// Every record as its own path, the target dir it holds and whether that is still one.
+fn records(state_dir: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
   let mut found = Vec::new();
   for record in std::fs::read_dir(state_dir.join(DIR)).into_iter().flatten().flatten() {
     let Ok(path) = std::fs::read(record.path()) else { continue };
@@ -46,14 +44,26 @@ pub fn known(state_dir: &Path) -> Vec<PathBuf> {
       continue;
     }
     let target = PathBuf::from(OsString::from_vec(path));
-    if target.join(TAG).is_file() {
-      found.push(target);
-    } else {
-      let _ = std::fs::remove_file(record.path());
-    }
+    let still_there = target.join(TAG).is_file();
+    found.push((record.path(), target, still_there));
   }
+  found
+}
+
+/// The recorded target dirs that are still there, sorted. Changes nothing.
+pub fn listed(state_dir: &Path) -> Vec<PathBuf> {
+  let mut found: Vec<PathBuf> = records(state_dir).into_iter().filter(|r| r.2).map(|r| r.1).collect();
   found.sort();
   found
+}
+
+/// [`listed`], after removing every record whose path is gone or no longer holds Cargo's
+/// tag: the directory was deleted or moved. A build in its new place records it again.
+pub fn known(state_dir: &Path) -> Vec<PathBuf> {
+  for (record, _, _) in records(state_dir).into_iter().filter(|r| !r.2) {
+    let _ = std::fs::remove_file(record);
+  }
+  listed(state_dir)
 }
 
 #[cfg(test)]
@@ -92,6 +102,8 @@ mod tests {
 
     std::fs::rename(root.join("a"), root.join("moved")).unwrap();
     std::fs::remove_file(b.join(TAG)).unwrap();
+    assert_eq!(listed(&state), Vec::<PathBuf>::new());
+    assert_eq!(std::fs::read_dir(state.join(DIR)).unwrap().count(), 2, "listing drops no record");
     assert_eq!(known(&state), Vec::<PathBuf>::new(), "one moved, the other is no longer a target dir");
     assert_eq!(std::fs::read_dir(state.join(DIR)).unwrap().count(), 0, "their records are dropped");
 
