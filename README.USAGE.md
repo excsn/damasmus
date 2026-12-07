@@ -34,7 +34,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 
 ## Core Concepts
 
-* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG` and a profile dir. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`. Cargo home's `registry` and `git` carry the same tag and are not target dirs.
+* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG` and a profile dir. A directory holding a profile dir with Cargo's `.fingerprint` counts too. That covers a target dir whose directory existed before Cargo ran, which Cargo does not tag. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`. Cargo home's `registry` and `git` carry the tag and are not target dirs. The directory Cargo makes for a `--target` triple is part of its target dir.
 * **Profile dir**: `target/debug`, `target/release` or the same under a target triple, where Cargo keeps `deps/`, `build/`, `.fingerprint/` and `incremental/`.
 * **Shareable file**: a file under `deps/` or `build/`, outside the shadow dir. The same crate built the same way gives the same bytes in every target dir.
 * **Clone**: a copy-on-write copy (APFS `clonefile`, Linux `FICLONE`) that shares its data blocks with the original until one of them is written.
