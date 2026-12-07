@@ -13,7 +13,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [What a Swap Skips](#what-a-swap-skips)
 * [Pruning Target Dirs](#pruning-target-dirs)
   * [Removing Incremental State](#removing-incremental-state)
-  * [Removing Replaced Units](#removing-replaced-units)
+  * [Removing Units Nothing Uses](#removing-units-nothing-uses)
   * [Removing Object Files](#removing-object-files)
   * [Pruning Beside a Build](#pruning-beside-a-build)
   * [Pruning on a Schedule](#pruning-on-a-schedule)
@@ -141,7 +141,7 @@ A dry run on one target dir, 10 GiB after five hours of edits and rebuilds:
 ```text
 Would remove 0 incremental units not rebuilt in 14 days, 0 B
 Kept 42 units
-Would remove 0 replaced units no compile in 14 days needed, 0 B
+Would remove 0 replaced or orphaned units no compile in 14 days needed, 0 B
 Would remove 7033 object files no debug map names, 293.0 MiB
 Would remove 9435 leftover links in .damasmus, 1.6 GiB
 Errors: 0
@@ -153,12 +153,14 @@ Errors: 0
 
 An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
 
-### Removing Replaced Units
+### Removing Units Nothing Uses
 
-A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against. A unit goes when both of these hold:
+A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. A dependency dropped from a manifest leaves its units behind the same way. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against.
+
+A unit goes when no compile within the limit needed it and one of these holds:
 
 * A later compile replaced it: the same package and target were compiled again in the same profile dir, under another hash.
-* No compile within the limit needed it: it was not compiled in that time and nothing compiled in that time depends on it.
+* It is a crate from Cargo home's registry or a git checkout there and no unit that stays depends on it.
 
 It goes with its records, its files in `deps/` and `examples/` and its directory in `build/`.
 
@@ -166,10 +168,11 @@ It goes with its records, its files in `deps/` and `examples/` and its directory
 .fingerprint/leaf-aaaa…      compiled today, needs mid-bbbb…          kept
 .fingerprint/mid-bbbb…       compiled a month ago                     kept: leaf needs it
 .fingerprint/mid-eeee…       compiled before that, old features       removed: mid-bbbb replaced it
-.fingerprint/tool-9999…      compiled two months ago, nothing newer   kept: nothing replaced it
+.fingerprint/extra-cccc…     from the registry, nothing depends on it removed
+.fingerprint/tool-9999…      the project's own, nothing newer         kept
 ```
 
-A unit nothing replaced stays however old it is, since removing it would only make Cargo build it again. Files in `deps/` that have no record in `.fingerprint/` are left alone.
+A unit of the project's own that nothing replaced stays however old it is, since removing it would only make Cargo build it again. A unit directory Cargo made and never filled is left alone, as are files in `deps/` that have no record in `.fingerprint/`.
 
 ### Removing Object Files
 
@@ -189,7 +192,7 @@ The same pass removes what the shadow dir holds for no use: links to files that 
 Skipped: 1 target dirs with a build running, 1 whose last build stopped halfway
 ```
 
-After a build that stopped halfway, on a compile error for example, Cargo's records name a dependency by a fingerprint it no longer has. `prune` then goes by the dependency's name and keeps every unit of that name. A target dir is only counted as stopped halfway when no unit has that name, which a renamed dependency can cause. Its units are then left alone until a build completes. Its object files are still pruned.
+After a build that stopped halfway, on a compile error for example, Cargo's records name a dependency by a fingerprint it no longer has. `prune` then keeps every unit of the dependency's name and every unit of its package, which it knows from any other record that names the same package. A target dir is only counted as stopped halfway when neither finds a unit. Its units are then left alone until a build completes. Its object files are still pruned.
 
 ### Pruning on a Schedule
 
