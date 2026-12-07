@@ -190,3 +190,107 @@ fn idle_secs_zero_keeps_the_server_running() {
   }
   assert!(exited.is_none(), "the server exited with --idle-secs 0: {exited:?}");
 }
+
+mod pruning {
+  use super::*;
+  use damasmus::cache::client::Client;
+  use damasmus::cache::protocol::{Request, Response, ServerStats};
+  use damasmus::server::{PruneSchedule, ServerOptions, serve};
+
+  const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+  /// Adds an object file no debug map names to the target dir under `roots`.
+  fn stale_object(roots: &Path, name: &str) -> PathBuf {
+    let target = roots.join("p/target");
+    write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG);
+    let object = target.join("debug/deps").join(name);
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::write(&object, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+    object
+  }
+
+  fn options(root: &Path, every: Duration) -> ServerOptions {
+    ServerOptions {
+      state_dir: root.join("st"),
+      store_dir: root.join("store"),
+      budget_bytes: u64::MAX,
+      compress_after: Duration::MAX,
+      threads: 2,
+      idle: Duration::ZERO,
+      gc_every: Duration::from_secs(600),
+      prune: Some(PruneSchedule {
+        roots: vec![root.join("roots")],
+        older_than: Duration::from_secs(14 * 24 * 3600),
+        every,
+        check_every: Duration::from_millis(50),
+      }),
+    }
+  }
+
+  async fn ask(state: PathBuf, request: Request) -> Response {
+    tokio::task::spawn_blocking(move || {
+      let started = Instant::now();
+      loop {
+        match Client::connect(&state).and_then(|client| client.request(&request)) {
+          Ok(response) => return response,
+          Err(e) if started.elapsed() > Duration::from_secs(10) => panic!("no server answered: {e}"),
+          Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+      }
+    })
+    .await
+    .unwrap()
+  }
+
+  async fn stats(state: &Path) -> ServerStats {
+    match ask(state.to_path_buf(), Request::Stats).await {
+      Response::Stats(stats) => stats,
+      other => panic!("{other:?}"),
+    }
+  }
+
+  async fn gone_within(path: &Path, limit: Duration) -> bool {
+    let started = Instant::now();
+    while path.exists() && started.elapsed() < limit {
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !path.exists()
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn the_server_prunes_its_roots_when_a_prune_is_due_and_not_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let first = stale_object(&root.join("roots"), "x-0123456789abcdef.1cgu.1old.rcgu.o");
+
+    let server = tokio::spawn(serve(options(&root, Duration::from_millis(100))));
+    assert!(gone_within(&first, Duration::from_secs(15)).await, "no prune ran");
+    let counted = stats(&state).await;
+    assert!(counted.prunes >= 1, "{counted:?}");
+    assert!(counted.last_prune_secs_ago.is_some_and(|ago| ago < 60), "{counted:?}");
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+
+    let second = stale_object(&root.join("roots"), "x-0123456789abcdef.1cgu.2old.rcgu.o");
+    let server = tokio::spawn(serve(options(&root, Duration::from_secs(3600))));
+    assert_eq!(stats(&state).await.prunes, 0);
+    assert!(!gone_within(&second, Duration::from_millis(600)).await, "the last prune was a moment ago, by an earlier server");
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_server_without_a_schedule_prunes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let object = stale_object(&root.join("roots"), "x-0123456789abcdef.1cgu.1old.rcgu.o");
+
+    let server = tokio::spawn(serve(ServerOptions { prune: None, ..options(&root, Duration::from_millis(100)) }));
+    assert_eq!(stats(&state).await.prunes, 0);
+    assert!(!gone_within(&object, Duration::from_millis(600)).await);
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+  }
+}

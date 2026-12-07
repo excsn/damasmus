@@ -26,6 +26,7 @@ pub enum Response {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerStats {
   pub pid: u32,
   pub uptime_secs: u64,
@@ -34,6 +35,12 @@ pub struct ServerStats {
   pub digests_from_memo: u64,
   pub digests_hashed: u64,
   pub memo_entries: u64,
+  /// Prunes of the configured roots this server has run.
+  pub prunes: u64,
+  /// Bytes those prunes freed.
+  pub pruned_bytes: u64,
+  /// How long ago the last prune by any server on this state dir finished.
+  pub last_prune_secs_ago: Option<u64>,
 }
 
 pub fn socket_path(state_dir: &Path) -> PathBuf {

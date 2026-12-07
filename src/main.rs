@@ -41,8 +41,8 @@ enum Command {
     #[command(subcommand)]
     command: CacheCommand,
   },
-  /// The cache server: holds file digests in memory and runs store GC. Wrappers start it
-  /// on their own; this runs it in the foreground.
+  /// The cache server: holds file digests in memory, runs store GC and prunes the configured
+  /// roots. Wrappers start it on their own; this runs it in the foreground.
   Server {
     /// Stop the running server.
     #[arg(long)]
@@ -253,6 +253,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("pid {} up {} s", s.pid, s.uptime_secs);
             println!("hits {} misses {}", s.hits, s.misses);
             println!("digests from memo {} hashed {} memo entries {}", s.digests_from_memo, s.digests_hashed, s.memo_entries);
+            match s.last_prune_secs_ago {
+              Some(ago) => println!("prunes {} freed {} last {} min ago", s.prunes, human(s.pruned_bytes), ago / 60),
+              None => println!("prunes {} freed {}", s.prunes, human(s.pruned_bytes)),
+            }
           }
           Response::Ok => println!("stopping"),
           other => println!("{other:?}"),
@@ -275,6 +279,12 @@ async fn run(cli: Cli) -> Result<(), String> {
         threads,
         idle: Duration::from_secs(idle_secs),
         gc_every: Duration::from_secs(600),
+        prune: config.prune_every().map(|every| damasmus::server::PruneSchedule {
+          roots: config.roots(),
+          older_than: config.prune_older_than(),
+          every,
+          check_every: Duration::from_secs(60),
+        }),
       })
       .await
       .map_err(|e| e.to_string())?;

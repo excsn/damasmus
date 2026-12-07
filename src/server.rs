@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -25,6 +25,53 @@ pub struct ServerOptions {
   /// The server exits after this long without a request.
   pub idle: Duration,
   pub gc_every: Duration,
+  /// The target dirs the server prunes by itself. `None` prunes nothing.
+  pub prune: Option<PruneSchedule>,
+}
+
+/// What the server prunes by itself and how often.
+#[derive(Debug, Clone)]
+pub struct PruneSchedule {
+  pub roots: Vec<PathBuf>,
+  /// What [`crate::prune::PruneOptions::older_than`] is for these prunes.
+  pub older_than: Duration,
+  /// A prune runs once this long has passed since the last one. The last one may have been
+  /// run by an earlier server on the same state dir.
+  pub every: Duration,
+  /// How often the server looks whether a prune is due.
+  pub check_every: Duration,
+}
+
+/// The file in the state dir whose modification time is when the last scheduled prune finished.
+const LAST_PRUNE: &str = "prune.last";
+
+/// How long ago the last scheduled prune on this state dir finished. `None` when there was
+/// none or its time is ahead of the clock.
+fn since_last_prune(state_dir: &Path) -> Option<Duration> {
+  let finished = std::fs::metadata(state_dir.join(LAST_PRUNE)).and_then(|m| m.modified()).ok()?;
+  SystemTime::now().duration_since(finished).ok()
+}
+
+/// Prunes the schedule's roots if a prune is due. `None` when none was due.
+async fn scheduled_prune(state_dir: PathBuf, schedule: PruneSchedule, threads: usize) -> Option<io::Result<crate::prune::PruneReport>> {
+  if since_last_prune(&state_dir).is_some_and(|since| since < schedule.every) {
+    return None;
+  }
+  let options = crate::prune::PruneOptions {
+    roots: schedule.roots,
+    threads,
+    older_than: schedule.older_than,
+    dry_run: false,
+  };
+  // A prune reads and removes files for seconds, so it runs off the threads that answer wrappers.
+  let runtime = tokio::runtime::Handle::current();
+  let report = tokio::task::spawn_blocking(move || runtime.block_on(crate::prune::prune(&options)))
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e)));
+  if report.is_ok() {
+    let _ = File::create(state_dir.join(LAST_PRUNE));
+  }
+  Some(report)
 }
 
 /// `(path, length, mtime in ns, inode)`: a digest stays valid while all four match.
@@ -39,6 +86,9 @@ struct Shared {
   misses: AtomicU64,
   from_memo: AtomicU64,
   hashed: AtomicU64,
+  prunes: AtomicU64,
+  pruned_bytes: AtomicU64,
+  state_dir: PathBuf,
   stop: Notify,
 }
 
@@ -123,6 +173,9 @@ impl Shared {
         digests_from_memo: self.from_memo.load(Ordering::Relaxed),
         digests_hashed: self.hashed.load(Ordering::Relaxed),
         memo_entries: self.memo.metrics().current_cost,
+        prunes: self.prunes.load(Ordering::Relaxed),
+        pruned_bytes: self.pruned_bytes.load(Ordering::Relaxed),
+        last_prune_secs_ago: since_last_prune(&self.state_dir).map(|since| since.as_secs()),
       }),
       Request::Stop => {
         self.stop.notify_one();
@@ -173,6 +226,9 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
     misses: AtomicU64::new(0),
     from_memo: AtomicU64::new(0),
     hashed: AtomicU64::new(0),
+    prunes: AtomicU64::new(0),
+    pruned_bytes: AtomicU64::new(0),
+    state_dir: options.state_dir.clone(),
     stop: Notify::new(),
   });
 
@@ -207,6 +263,44 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
       })
     })
     .await;
+
+  if let Some(schedule) = options.prune.clone() {
+    let state_dir = options.state_dir.clone();
+    let threads = options.threads;
+    let counters = Arc::clone(&shared);
+    let check = turnkeeper::job::TKJobRequest::from_interval("target dir prune", schedule.check_every, 0);
+    let _ = scheduler
+      .add_job_async(check, move || {
+        let (state_dir, schedule, counters) = (state_dir.clone(), schedule.clone(), Arc::clone(&counters));
+        Box::pin(async move {
+          match scheduled_prune(state_dir, schedule, threads).await {
+            None => true,
+            Some(Ok(report)) => {
+              let freed = report.removed_bytes + report.removed_artifact_bytes + report.removed_object_bytes + report.removed_shadow_bytes;
+              counters.prunes.fetch_add(1, Ordering::Relaxed);
+              counters.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
+              tracing::info!(
+                incremental = report.removed_units,
+                units = report.removed_artifact_units,
+                objects = report.removed_objects,
+                shadow_links = report.removed_shadow_links,
+                bytes = freed,
+                busy = report.busy_targets,
+                unsettled = report.unsettled_targets,
+                errors = report.errors.len(),
+                "target dir prune"
+              );
+              true
+            }
+            Some(Err(e)) => {
+              tracing::warn!(error = %e, "target dir prune");
+              false
+            }
+          }
+        })
+      })
+      .await;
+  }
 
   tracing::info!(socket = %socket.display(), "damasmus server listening");
   loop {

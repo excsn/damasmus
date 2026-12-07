@@ -15,6 +15,7 @@ use std::time::Duration;
 ///   minAgeSecs: 600
 /// prune:
 ///   olderThanDays: 14
+///   everyMins: 60
 /// cache:
 ///   storeDir: ~/Library/Caches/damasmus/store
 ///   budgetGib: 50
@@ -40,6 +41,9 @@ pub struct DedupConfig {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PruneConfig {
   pub older_than_days: u64,
+  /// The server prunes `roots` once this many minutes have passed since it last did. 0 turns
+  /// that off.
+  pub every_mins: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,7 +68,10 @@ impl Default for DedupConfig {
 
 impl Default for PruneConfig {
   fn default() -> Self {
-    Self { older_than_days: 14 }
+    Self {
+      older_than_days: 14,
+      every_mins: 60,
+    }
   }
 }
 
@@ -156,6 +163,12 @@ impl Config {
     Duration::from_secs(self.prune.older_than_days * 24 * 3600)
   }
 
+  /// How often the server prunes `roots`. `None` when it should not: no roots or
+  /// `prune.everyMins` 0.
+  pub fn prune_every(&self) -> Option<Duration> {
+    (!self.roots.is_empty() && self.prune.every_mins > 0).then(|| Duration::from_secs(self.prune.every_mins.saturating_mul(60)))
+  }
+
   pub fn compress_after(&self) -> Duration {
     Duration::from_secs(self.cache.compress_after_hours.saturating_mul(3600))
   }
@@ -202,13 +215,14 @@ mod tests {
   #[test]
   fn every_key_is_camel_case() {
     let config = read(
-      "roots: [/r]\nthreads: 3\nstateDir: /s\ndedup:\n  minAgeSecs: 5\nprune:\n  olderThanDays: 3\ncache:\n  storeDir: /c\n  budgetGib: 7\n  keyEnv: [DATABASE_URL]\n  keyPaths: [schema]\n  compressAfterHours: 2\n",
+      "roots: [/r]\nthreads: 3\nstateDir: /s\ndedup:\n  minAgeSecs: 5\nprune:\n  olderThanDays: 3\n  everyMins: 15\ncache:\n  storeDir: /c\n  budgetGib: 7\n  keyEnv: [DATABASE_URL]\n  keyPaths: [schema]\n  compressAfterHours: 2\n",
     )
     .unwrap();
     assert_eq!(config.threads, Some(3));
     assert_eq!(config.state_dir.as_deref(), Some("/s"));
     assert_eq!(config.dedup.min_age_secs, 5);
     assert_eq!(config.prune.older_than_days, 3);
+    assert_eq!(config.prune_every(), Some(Duration::from_secs(15 * 60)));
     assert_eq!(config.cache.store_dir.as_deref(), Some("/c"));
     assert_eq!(config.cache.budget_gib, 7);
     assert_eq!(config.cache.key_env, vec!["DATABASE_URL"]);
