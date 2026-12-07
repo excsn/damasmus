@@ -39,7 +39,7 @@ pub struct PruneReport {
   /// nothing rustc can load from `deps/`.
   pub removed_shadow_links: usize,
   pub removed_shadow_bytes: u64,
-  /// Target dirs whose artifacts were left alone because a build held Cargo's lock on them.
+  /// Target dirs left alone because a build held Cargo's lock on them.
   pub busy_targets: usize,
   /// Target dirs whose units were left alone because their last build stopped halfway, so
   /// what its units need is not known.
@@ -66,7 +66,7 @@ fn unit_dir(target: &Path, file: &Path) -> Option<PathBuf> {
 const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
 /// Takes Cargo's locks on every profile dir without waiting, so no build starts or runs
-/// while their artifacts are judged. `None` when a build holds one.
+/// while the target dir is pruned. `None` when a build holds one.
 fn cargo_locks(profiles: &[PathBuf]) -> Option<Vec<File>> {
   let mut held = Vec::new();
   for profile in profiles {
@@ -255,14 +255,20 @@ fn prune_artifacts(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_r
 /// - every object file no debug map names
 /// - what the cache's shadow dir holds for no use
 ///
-/// The last three leave a target dir alone while a build holds Cargo's lock on it.
+/// A target dir is left alone while a build holds Cargo's lock on it. A build that starts
+/// while one is being pruned waits for the prune.
 pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
   let mut report = PruneReport::default();
   let mut m = scan(&options.roots, options.threads).await?;
   report.errors.append(&mut m.errors);
 
-  let mut units: BTreeMap<PathBuf, (i64, u64)> = BTreeMap::new();
+  let now = SystemTime::now();
+  let now_ns = now.duration_since(UNIX_EPOCH).map_or(i64::MAX, |d| d.as_nanos() as i64);
+  let limit_ns = options.older_than.as_nanos() as i64;
+  let since = now.checked_sub(options.older_than).unwrap_or(UNIX_EPOCH);
+
   for target in &m.targets {
+    let mut units: BTreeMap<PathBuf, (i64, u64)> = BTreeMap::new();
     for file in target.files.iter().filter(|f| f.category == Category::Incremental) {
       if let Some(unit) = unit_dir(&target.path, &file.path) {
         let entry = units.entry(unit).or_insert((i64::MIN, 0));
@@ -270,34 +276,28 @@ pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
         entry.1 += file.len;
       }
     }
-  }
 
-  let now = SystemTime::now();
-  let now_ns = now.duration_since(UNIX_EPOCH).map_or(i64::MAX, |d| d.as_nanos() as i64);
-  let limit_ns = options.older_than.as_nanos() as i64;
-
-  for (unit, (newest_ns, bytes)) in units {
-    if now_ns - newest_ns < limit_ns {
-      report.kept_units += 1;
-      continue;
-    }
-    if !options.dry_run {
-      if let Err(e) = std::fs::remove_dir_all(&unit) {
-        report.errors.push(ScanError::new(&unit, e));
-        continue;
-      }
-    }
-    report.removed_units += 1;
-    report.removed_bytes += bytes;
-  }
-
-  let since = now.checked_sub(options.older_than).unwrap_or(UNIX_EPOCH);
-  for target in &m.targets {
     let profiles = walk::profile_dirs(&target.path);
     let Some(_locks) = cargo_locks(&profiles) else {
       report.busy_targets += 1;
+      report.kept_units += units.len();
       continue;
     };
+
+    for (unit, (newest_ns, bytes)) in units {
+      if now_ns - newest_ns < limit_ns {
+        report.kept_units += 1;
+        continue;
+      }
+      if !options.dry_run {
+        if let Err(e) = std::fs::remove_dir_all(&unit) {
+          report.errors.push(ScanError::new(&unit, e));
+          continue;
+        }
+      }
+      report.removed_units += 1;
+      report.removed_bytes += bytes;
+    }
     prune_artifacts(&target.path, &profiles, since, options.dry_run, &mut report);
   }
   Ok(report)

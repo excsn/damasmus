@@ -259,3 +259,27 @@ mod with_cargo {
     }
   }
 }
+
+#[tokio::test]
+async fn incremental_state_in_a_target_dir_a_build_holds_is_left_alone() {
+  use std::os::fd::AsRawFd;
+  let dir = tempfile::tempdir().unwrap();
+  let target = dir.path().join("p/target");
+  write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  let old = target.join("debug/incremental/old_crate-1a2b3c/s-1/dep-graph.bin");
+  write(&old, &[1u8; 1000]);
+  age(&old, 30 * DAY);
+  write(&target.join("debug/.cargo-lock"), b"");
+  let building = fs::File::open(target.join("debug/.cargo-lock")).unwrap();
+  // SAFETY: flock on a descriptor this test owns.
+  assert_eq!(unsafe { libc::flock(building.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+  let held = prune(&options(dir.path())).await.unwrap();
+  assert_eq!((held.busy_targets, held.removed_units, held.kept_units), (1, 0, 1), "{held:?}");
+  assert!(old.exists());
+
+  drop(building);
+  let free = prune(&options(dir.path())).await.unwrap();
+  assert_eq!((free.busy_targets, free.removed_units), (0, 1), "{free:?}");
+  assert!(!old.exists());
+}
