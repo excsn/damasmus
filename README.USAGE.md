@@ -72,7 +72,7 @@ damasmus cache stats
 
 ## Configuring DamasMus
 
-Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Roots on the command line replace `roots`.
+Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Directories on the command line replace `roots`. `measure` and `prune` with no directories work on `roots` and on every target dir a build has run in, so they need no config. `dedup` works on the directories it is given or on `roots`.
 
 ```yaml
 roots: [~/excsn, ~/projects]
@@ -97,6 +97,7 @@ Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` 
 
 ```sh
 damasmus measure ~/excsn ~/projects
+damasmus measure
 ```
 
 The report gives totals, bytes by category (`deps`, `build`, `incremental`, `.fingerprint`, other), the 20 largest target dirs, duplicate groups and the bytes dedup would free per crate. It only reads. Each inode counts once, so Cargo's hard links do not inflate it. Only shareable files whose size another shareable file also has are hashed.
@@ -146,7 +147,7 @@ Would remove 9435 leftover links in .damasmus, 1.6 GiB
 Errors: 0
 ```
 
-`prune` removes what no build of the last `prune.olderThanDays` (14 by default) used. `--older-than-days` overrides it for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
+`prune` removes what no build of the last `prune.olderThanDays` (14 by default) used. With no directories it covers `roots` and every target dir a build has run in. `--older-than-days` overrides it for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
 
 ### Removing Incremental State
 
@@ -411,6 +412,8 @@ Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when
 damasmus: /Users/me/.config/damasmus/config.yaml: Configuration Error: unknown field `state_dir`, expected one of `roots`, `threads`, `stateDir`, `dedup`, `prune`, `cache`
 damasmus: another dedup run holds /Users/me/Library/Caches/damasmus/dedup.lock
 ```
+
+`measure` and `prune` with no directories, no `roots` and no build recorded yet stop with `no directories given, no roots in <config> and no build has run through damasmus yet`.
 
 Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
 
