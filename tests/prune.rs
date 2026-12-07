@@ -351,18 +351,35 @@ mod from_the_command_line {
   }
 
   #[test]
-  fn a_command_with_no_directory_to_work_on_says_what_is_missing() {
+  fn with_nothing_recorded_and_no_roots_prune_and_measure_work_on_the_current_directory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let state = root.join("st");
-    for command in ["prune", "measure"] {
-      let refused = damasmus(&state, &[command]);
-      assert!(!refused.status.success(), "{command}");
-      assert!(text(&refused.stderr).contains("no build has run through damasmus"), "{command}: {}", text(&refused.stderr));
-    }
+    let object = recorded_target(&root, &state);
+    fs::remove_dir_all(state.join("targets")).unwrap();
+    let here = |args: &[&str]| {
+      Command::new(DAMASMUS)
+        .args(args)
+        .current_dir(&root)
+        .env("DAMASMUS_CONFIG", state.join("no-config.yaml"))
+        .env("DAMASMUS_STATE_DIR", &state)
+        .env("DAMASMUS_STORE", state.join("store"))
+        .output()
+        .unwrap()
+    };
 
-    recorded_target(&root, &state);
-    let dedup = damasmus(&state, &["dedup", "--dry-run"]);
+    let measured = here(&["measure"]);
+    assert!(measured.status.success(), "{}", text(&measured.stderr));
+    assert!(text(&measured.stdout).contains("- Target dirs: 1\n"), "{}", text(&measured.stdout));
+
+    let pruned = here(&["prune"]);
+    assert!(pruned.status.success(), "{}", text(&pruned.stderr));
+    assert!(!object.exists());
+    let said = text(&pruned.stderr);
+    assert!(said.contains("no build recorded since this version was installed"), "{said}");
+    assert!(said.contains(&format!("working on the current directory, {}", root.display())), "{said}");
+
+    let dedup = here(&["dedup", "--dry-run"]);
     assert!(!dedup.status.success());
     assert!(text(&dedup.stderr).contains("no roots given"), "dedup works on the directories it is given or on roots: {}", text(&dedup.stderr));
   }

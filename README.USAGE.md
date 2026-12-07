@@ -72,7 +72,7 @@ damasmus cache stats
 
 ## Configuring DamasMus
 
-Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Directories on the command line replace `roots`. `measure` and `prune` with no directories work on `roots` and on every target dir a build has run in, so they need no config. `dedup` works on the directories it is given or on `roots`.
+Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Directories on the command line replace `roots`. `measure` and `prune` with no directories work on `roots` and on every target dir a build has run in, so they need no config. With none of either they work on the current directory and say so. `dedup` works on the directories it is given or on `roots`.
 
 ```yaml
 roots: [~/excsn, ~/projects]
@@ -412,8 +412,6 @@ Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when
 damasmus: /Users/me/.config/damasmus/config.yaml: Configuration Error: unknown field `state_dir`, expected one of `roots`, `threads`, `stateDir`, `dedup`, `prune`, `cache`
 damasmus: another dedup run holds /Users/me/Library/Caches/damasmus/dedup.lock
 ```
-
-`measure` and `prune` with no directories, no `roots` and no build recorded yet stop with `no directories given, no roots in <config> and no build has run through damasmus yet`.
 
 Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
 

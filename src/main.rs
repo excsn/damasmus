@@ -21,7 +21,7 @@ enum Command {
   /// duplicates. Reads only.
   Measure {
     /// Directories to search. Defaults to `roots` from the config and the target dirs builds
-    /// have run in.
+    /// have run in, or the current directory when there are none of either.
     roots: Vec<PathBuf>,
   },
   /// Replace exact duplicates in deps/ and build/ with copy-on-write clones of one copy.
@@ -74,7 +74,7 @@ enum Command {
   /// nothing compiled lately needs and object files no debug map names.
   Prune {
     /// Directories to search. Defaults to `roots` from the config and the target dirs builds
-    /// have run in.
+    /// have run in, or the current directory when there are none of either.
     roots: Vec<PathBuf>,
     #[arg(long)]
     dry_run: bool,
@@ -138,7 +138,8 @@ fn roots(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The directories a command that needs none named works on: the ones given, else `roots`
-/// from the config with every target dir a build has recorded.
+/// from the config with every target dir a build has recorded, else the current directory.
+/// It says so on stderr when it falls back to the current directory.
 fn roots_or_recorded(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
   if !given.is_empty() {
     return Ok(given);
@@ -146,10 +147,14 @@ fn roots_or_recorded(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf
   let mut roots = config.roots();
   roots.extend(damasmus::targets::listed(&config.state_dir()));
   if roots.is_empty() {
-    return Err(format!(
-      "no directories given, no roots in {} and no build has run through damasmus yet",
+    let nothing_known = format!(
+      "no directories given, no roots in {} and no build recorded since this version was installed",
       damasmus::config::config_path().display()
-    ));
+    );
+    let here = std::env::current_dir().map_err(|e| format!("{nothing_known}. The current directory cannot be read: {e}"))?;
+    eprintln!("damasmus: {nothing_known}");
+    eprintln!("damasmus: working on the current directory, {}", here.display());
+    roots.push(here);
   }
   Ok(roots)
 }
