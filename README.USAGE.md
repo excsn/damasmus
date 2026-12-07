@@ -11,7 +11,11 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 * [Deduplicating Artifacts](#deduplicating-artifacts)
   * [What a Swap Keeps](#what-a-swap-keeps)
   * [What a Swap Skips](#what-a-swap-skips)
-* [Pruning Incremental State](#pruning-incremental-state)
+* [Pruning Target Dirs](#pruning-target-dirs)
+  * [Removing Incremental State](#removing-incremental-state)
+  * [Removing Units Nothing Needs](#removing-units-nothing-needs)
+  * [Removing Object Files](#removing-object-files)
+  * [Pruning Beside a Build](#pruning-beside-a-build)
 * [Installing the Wrapper](#installing-the-wrapper)
   * [Running the Server at Login](#running-the-server-at-login)
   * [Checking and Undoing an Install](#checking-and-undoing-an-install)
@@ -29,22 +33,25 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 
 ## Core Concepts
 
-* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG`. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`.
+* **Target dir**: a directory holding Cargo's `CACHEDIR.TAG` and a profile dir. DamasMus finds them under the roots you give it and never follows symlinks or enters `.git`. Cargo home's `registry` and `git` carry the same tag and are not target dirs.
+* **Profile dir**: `target/debug`, `target/release` or the same under a target triple, where Cargo keeps `deps/`, `build/`, `.fingerprint/` and `incremental/`.
 * **Shareable file**: a file under `deps/` or `build/`, outside the shadow dir. The same crate built the same way gives the same bytes in every target dir.
 * **Clone**: a copy-on-write copy (APFS `clonefile`, Linux `FICLONE`) that shares its data blocks with the original until one of them is written.
 * **Swap**: replacing a duplicate file with a clone of the group's kept copy.
 * **Memo**: the record of each hashed file's length, mtime, inode and digest in the state dir. A rescan hashes only what changed.
 * **Journal**: an ironwal log of swaps in progress, so an interrupted run's temp files are removed on the next start.
 * **Incremental unit**: one `incremental/<crate>-<hash>` directory.
+* **Unit**: one compile Cargo plans, such as a crate's library or its build script. Its hash names its records in `.fingerprint/`, its files in `deps/` and its directory in `build/`.
+* **Debug map**: the list of object files a macOS executable or dylib takes its debug info from.
 * **Session**: one finalized `s-<time>-<random>-<svh>` directory inside an incremental unit, the state rustc reuses on the next compile of that crate. The store keeps the one each incremental compile wrote.
 * **Store**: the content-addressed directory of compile results the cache serves from.
 * **Key**: the BLAKE3 hash that names a compile in the store.
 * **Manifest**: the files and environment variables a compile read, kept so a repeat lookup needs no rustc run.
-* **Shadow dir**: `target/<profile>/.damasmus/deps`, a mirror of `deps/` made of hard links that the rustc runs DamasMus starts read in its place once a hit has restored a proc-macro.
+* **Shadow dir**: `target/<profile>/.damasmus/deps`, a mirror of the libraries in `deps/` made of hard links that the rustc runs DamasMus starts read in its place once a hit has restored a proc-macro.
 * **Remapped path**: a path rustc writes in a different form. DamasMus has the workspace written as `.` and the target dir as `target/<profile>`, so outputs match across checkouts.
 * **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
 * **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
-* **State dir**: memo, journal, stats log, telemetry log, server socket and lock. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
+* **State dir**: memo, journal, stats log, telemetry log, server socket and locks. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
 
 ## Quick Start
 
@@ -64,25 +71,25 @@ damasmus cache stats
 
 ## Configuring DamasMus
 
-Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional. Roots on the command line replace `roots`.
+Settings live in `~/.config/damasmus/config.yaml` or the file named by `DAMASMUS_CONFIG`. Every key is optional and written in camelCase. A key DamasMus does not have stops the command with an error that names it. Roots on the command line replace `roots`.
 
 ```yaml
 roots: [~/excsn, ~/projects]
 threads: 8
-state_dir: ~/Library/Caches/damasmus
+stateDir: ~/Library/Caches/damasmus
 dedup:
-  min_age_secs: 600
+  minAgeSecs: 600
 prune:
-  older_than_days: 14
+  olderThanDays: 14
 cache:
-  store_dir: ~/Library/Caches/damasmus/store
-  budget_gib: 50
-  compress_after_hours: 24
-  key_env: [DATABASE_URL, SQLX_OFFLINE]
-  key_paths: [.sqlx]
+  storeDir: ~/Library/Caches/damasmus/store
+  budgetGib: 50
+  compressAfterHours: 24
+  keyEnv: [DATABASE_URL, SQLX_OFFLINE]
+  keyPaths: [.sqlx]
 ```
 
-Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` and `DAMASMUS_MODE`. `DAMASMUS_KEY_ENV` (comma-separated) and `DAMASMUS_KEY_PATHS` (separated like `PATH`) add to `key_env` and `key_paths`.
+Environment variables override the file: `DAMASMUS_STATE_DIR`, `DAMASMUS_STORE` and `DAMASMUS_MODE`. `DAMASMUS_KEY_ENV` (comma-separated) and `DAMASMUS_KEY_PATHS` (separated like `PATH`) add to `keyEnv` and `keyPaths`.
 
 ## Measuring Target Dirs
 
@@ -101,6 +108,8 @@ damasmus dedup
 
 Each group of identical shareable files keeps its first path and every other file becomes a clone of it. A second run finds the clones in the memo and swaps nothing.
 
+One run at a time writes: a second `dedup` on the same state dir stops with an error while the first holds its lock. `--dry-run` writes nothing, the journal included, so it runs beside a real run.
+
 ### What a Swap Keeps
 
 The clone gets the replaced file's mtime, atime and mode before it is renamed into place. Cargo's freshness checks read output mtimes, so a target dir stays fresh: the next `cargo build` compiles nothing.
@@ -111,19 +120,67 @@ The clone gets the replaced file's mtime, atime and mode before it is renamed in
 damasmus dedup --min-age-secs 1800
 ```
 
-* Files written within `min_age_secs` (600 by default), to stay clear of running builds.
+* Files written within `dedup.minAgeSecs` (600 by default), to stay clear of running builds.
 * A file whose length, mtime or inode changed after it was hashed. Both files are checked again before the clone and before the rename.
 * A hard-linked file with a link outside the scanned target dirs, since replacing only some links frees nothing. When every link is known, each one is replaced.
 * Files on another volume than the kept copy.
 
-## Pruning Incremental State
+## Pruning Target Dirs
 
 ```sh
 damasmus prune --dry-run
-damasmus prune --older-than-days 30
+damasmus prune
+damasmus prune ~/excsn/snapfire --older-than-days 3
 ```
 
+A dry run on one target dir, 10 GiB after five hours of edits and rebuilds:
+
+```text
+Would remove 0 incremental units not rebuilt in 14 days, 0 B
+Kept 42 units
+Would remove 0 units no compile in 14 days needed, 0 B
+Would remove 7033 object files no debug map names, 293.0 MiB
+Would remove 9435 leftover links in .damasmus, 1.6 GiB
+Errors: 0
+```
+
+`prune` removes what no build of the last `prune.olderThanDays` (14 by default) used. `--older-than-days` overrides it for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
+
+### Removing Incremental State
+
 An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
+
+### Removing Units Nothing Needs
+
+A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against. A unit stays when it was compiled within the limit or when a unit that was depends on it. Every other unit goes, with its records, its files in `deps/` and `examples/` and its directory in `build/`.
+
+```text
+.fingerprint/leaf-aaaa…      compiled today, needs mid-bbbb…      kept
+.fingerprint/mid-bbbb…       compiled a month ago                 kept: leaf needs it
+.fingerprint/mid-eeee…       compiled a month ago, old features   removed
+```
+
+A test target nobody has rebuilt within the limit goes as well, even when its library is still in use. It relinks the next time it is asked for. Files in `deps/` that have no record in `.fingerprint/` are left alone.
+
+### Removing Object Files
+
+```sh
+ls target/debug/deps | grep -c 'rcgu.o$'
+```
+
+macOS dev builds keep debug info in object files, so rustc leaves every one it writes in `deps/` and each rebuild of a crate adds a set under new names. A debugger finds the ones it needs through the debug map of the executable or dylib it is looking at. `prune` reads the debug map of every linked file in `deps/`, `examples/` and the build script dirs and removes the Mach-O object files none of them names. A library's object files are read from inside its rlib, so the loose ones all go. On Linux the object files are a different format and are left alone.
+
+The same pass removes what the shadow dir holds for no use: links to files that are gone from `deps/` and temp links.
+
+### Pruning Beside a Build
+
+The last two rules judge files a build may be writing, so `prune` takes Cargo's own locks on a target dir first, without waiting. A target dir with a build running is skipped and counted:
+
+```text
+Skipped: 1 target dirs with a build running, 1 whose last build stopped halfway
+```
+
+After a build that stopped halfway, on a compile error for example, Cargo's records name dependencies that have been replaced since. What each unit needs is then not known, so that target dir's units are left alone until a build completes. Its object files are still pruned.
 
 ## Installing the Wrapper
 
@@ -132,7 +189,7 @@ damasmus install
 damasmus install --replace
 ```
 
-`install` sets `build.rustc-wrapper` in `$CARGO_HOME/config.toml` (`~/.cargo/config.toml` by default) to the full path of the running binary and leaves the rest of the file as written. When another wrapper is set it stops and names it. `--replace` replaces it and records it in the state dir for `uninstall`. `install` also stops a running server, so the service or the next build starts it again on the installed binary.
+`install` sets `build.rustc-wrapper` in `$CARGO_HOME/config.toml` (`~/.cargo/config.toml` by default) to the full path of the running binary and leaves the rest of the file as written. A config that is a symlink stays one: the file it points at is the one rewritten. When another wrapper is set it stops and names it. `--replace` replaces it and records it in the state dir for `uninstall`. `install` also stops a running server, so the service or the next build starts it again on the installed binary.
 
 From a checkout, the script builds the release binary, copies it to `~/.local/bin/damasmus` and runs `damasmus install` with the same flags:
 
@@ -183,9 +240,9 @@ Library (`lib`, `rlib`) and proc-macro crates, incremental or not, plus build sc
 
 A hit on an incremental compile also restores the incremental session the stored compile wrote, in place of that crate's `incremental/` dir. The next edit reuses its type checking but redoes code generation, so it is slower than usual once.
 
-The key covers rustc's `-vV`, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count.
+The key covers rustc's `-vV`, the arguments, every `--extern` file's content, every source file the compile reads with its content, the environment variables it reads and the linker for proc-macros and build scripts. On macOS the linker in `/usr/bin` is a shim, so the key takes the compiler driver, the linker and the SDK of the active developer directory instead. Paths under the target dir's profile directory are taken relative to it, so a build script's `OUT_DIR` keys the same in every target dir while the generated files' contents still count.
 
-A proc-macro or build tool can read files and environment variables rustc never records, so a change to them would not change the key. `sqlx::query!` reads `DATABASE_URL` and the `.sqlx` directory, for example. Name them in `cache.key_env` and `cache.key_paths` and every key includes their values and contents; a path that is a directory counts every file under it. A crate that changes with them then misses instead of being served from an older schema.
+A proc-macro or build tool can read files and environment variables rustc never records, so a change to them would not change the key. `sqlx::query!` reads `DATABASE_URL` and the `.sqlx` directory, for example. Name them in `cache.keyEnv` and `cache.keyPaths` and every key includes their values and contents; a path that is a directory counts every file under it. A crate that changes with them then misses instead of being served from an older schema.
 
 ```sh
 DAMASMUS_KEY_ENV=DATABASE_URL,SQLX_OFFLINE DAMASMUS_KEY_PATHS=.sqlx cargo build
@@ -201,7 +258,7 @@ target/debug/.damasmus/deps/libserde_derive-1f2e.dylib     hard link to the stor
 target/debug/.damasmus/deps/libserde-9a3b.rlib             hard link to deps/libserde-9a3b.rlib
 ```
 
-Each rustc DamasMus starts, a miss or a binary passed through, gets its `-L dependency=` and `--extern` paths into `deps/` pointed at the shadow dir. The shadow dir is first brought in line with `deps/`, so a file rebuilt in `deps/` replaces the store link. The store's copy is scanned once, the first time any target dir loads it. A target dir that never restored a proc-macro has no shadow dir and rustc reads `deps/` as usual. Debug info of binaries built this way names the shadow dir, which lives as long as the target dir.
+Each rustc DamasMus starts, a miss or a binary passed through, gets its `-L dependency=` and `--extern` paths into `deps/` pointed at the shadow dir. The shadow dir is first brought in line with `deps/`, so a file rebuilt in `deps/` replaces the store link. It holds only what rustc loads from there: rlibs, their metadata and dylibs. The store's copy is scanned once, the first time any target dir loads it. A target dir that never restored a proc-macro has no shadow dir and rustc reads `deps/` as usual. Debug info of binaries built this way names the shadow dir, which lives as long as the target dir.
 
 ### Sharing Across Checkouts
 
@@ -227,7 +284,7 @@ damasmus cache stats --reset
 damasmus cache stats --bytes
 ```
 
-Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir. On macOS it also prints how much of the store no target dir shares, which is what deleting the store would free: a stored file is a clone of the build's own and costs nothing extra until one side is replaced. `--bytes` prints sizes in bytes.
+Hits, misses, failed compiles and pass-throughs by reason, from the stats log in the state dir. The log keeps the most recent runs: at 32 MiB it becomes `cache-stats.log.1` in place of the one before it and a new log starts. On macOS it also prints how much of the store no target dir shares, which is what deleting the store would free: a stored file is a clone of the build's own and costs nothing extra until one side is replaced. `--bytes` prints sizes in bytes.
 
 ### Finding Where a Build's Time Went
 
@@ -255,7 +312,7 @@ Slowest:
       7252 ms M snapfire_fsr_cli key 34 lookup 1 lock 4 compile 7185 store 16 fallbacks 0 hashed here 0 in 0 ms
 ```
 
-Every wrapped rustc run appends one line to `telemetry.log` in the state dir. `telemetry` sums those lines. Each run's time is split into computing the key, looking it up in the store, waiting on another wrapper building the same crate, running rustc and storing the result. The server lines count the digest requests the server answered. "Not answered by the server" counts requests that failed or timed out, whose files the wrapper then hashed itself. "Hashed here" is what that hashing cost. The slowest runs are listed with their outcome: `H` hit, `M` miss, `F` failed compile, `P` passed through. `--since-minutes` and `--crate` narrow what is summed, `--slowest` sets how many runs are listed (10 by default) and `--reset` empties the log after printing.
+Every wrapped rustc run appends one line to `telemetry.log` in the state dir, which is kept to two files of 32 MiB the same way as the stats log. `telemetry` sums the lines both hold. Each run's time is split into computing the key, looking it up in the store, waiting on another wrapper building the same crate, running rustc and storing the result. The server lines count the digest requests the server answered. "Not answered by the server" counts requests that failed or timed out, whose files the wrapper then hashed itself. "Hashed here" is what that hashing cost. The slowest runs are listed with their outcome: `H` hit, `M` miss, `F` failed compile, `P` passed through. `--since-minutes` and `--crate` narrow what is summed, `--slowest` sets how many runs are listed (10 by default) and `--reset` empties the log after printing.
 
 ### Explaining a Miss
 
@@ -280,7 +337,9 @@ damasmus cache gc --budget-gib 20
 damasmus cache gc --compress-after-hours 0
 ```
 
-Each GC first compresses, with zstd, the stored files no target dir shares any more in entries unused for `cache.compress_after_hours` (24 by default; `--compress-after-hours` overrides it), then removes least recently used entries until the store fits. A hit on a compressed entry expands it back into the store and clones it into place, so the store copy shares blocks with the target dir again and the next hit is a plain clone. A file a target dir still shares stays a clone, since it costs nothing extra. Compression needs to know what is shared, so it runs on macOS only.
+Each GC first compresses, with zstd, the stored files no target dir shares any more in entries unused for `cache.compressAfterHours` (24 by default; `--compress-after-hours` overrides it), then removes least recently used entries until the store fits. A hit on a compressed entry expands it back into the store and clones it into place, so the store copy shares blocks with the target dir again and the next hit is a plain clone. A file a target dir still shares stays a clone, since it costs nothing extra. Compression needs to know what is shared, so it runs on macOS only.
+
+GC then clears what the entries it kept cannot use: manifests last used before the oldest of them, lock files no compile holds and what an interrupted write left behind. Its last line counts them.
 
 Stored outputs and sessions are clones of the build's files, so a new entry costs little extra disk until one side changes. `du` counts clones in full and overstates what the store costs on disk; `damasmus cache stats` reports the part no target dir shares.
 
@@ -312,10 +371,17 @@ docker run -v /excsn/cache/damasmus:/cache/damasmus -e DAMASMUS_MODE=local -e DA
 RUN --mount=type=cache,target=/cache/damasmus DAMASMUS_MODE=local DAMASMUS_STORE=/cache/damasmus cargo build
 ```
 
-Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins. When two builds need the same crate at once, one compiles it and the other waits for its entry, so it compiles once. `damasmus cache stats` counts those as hits after waiting.
+Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins. An entry found without one of its outputs is replaced by the next compile of that key. When two builds need the same crate at once, one compiles it and the other waits for its entry, so it compiles once. `damasmus cache stats` counts those as hits after waiting.
 
 ## Error Handling
 
-Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when it cannot run. Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
+Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when it cannot run. A config key DamasMus does not have and a `dedup` started while another one runs both end that way:
+
+```text
+damasmus: /Users/me/.config/damasmus/config.yaml: Configuration Error: unknown field `state_dir`, expected one of `roots`, `threads`, `stateDir`, `dedup`, `prune`, `cache`
+damasmus: another dedup run holds /Users/me/Library/Caches/damasmus/dedup.lock
+```
+
+Per-file problems during measure, dedup and prune do not stop the run: they are counted under `Errors:` and the first 20 are printed with their paths.
 
 In wrapper mode DamasMus exits with rustc's own exit code. A problem working out a key passes the compile through to rustc and records the reason in the stats log, so the cache never fails a build that rustc would pass.
