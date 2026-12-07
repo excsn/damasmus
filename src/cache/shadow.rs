@@ -98,6 +98,28 @@ fn leftovers(deps: &Path, shadow: &Path, present: &HashSet<OsString>) -> io::Res
   Ok(found)
 }
 
+/// What a `deps` dir's shadow dir holds for no use, as paths: each leftover link with the
+/// record beside it. Empty when `deps` has no shadow dir.
+pub fn leftover_paths(deps: &Path) -> Vec<PathBuf> {
+  let Some(shadow) = dir_for(deps).filter(|shadow| shadow.is_dir()) else { return Vec::new() };
+  let records = records_for(&shadow);
+  let mut paths = Vec::new();
+  for name in leftovers(deps, &shadow, &HashSet::new()).unwrap_or_default() {
+    paths.push(shadow.join(&name));
+    paths.extend(Some(records.join(&name)).filter(|record| record.exists()));
+  }
+  paths
+}
+
+/// The shadow dir's link to the `deps` file `name` and its record, whichever exist.
+pub fn paths_for(deps: &Path, name: &OsStr) -> Vec<PathBuf> {
+  let Some(shadow) = dir_for(deps) else { return Vec::new() };
+  [shadow.join(name), records_for(&shadow).join(name)]
+    .into_iter()
+    .filter(|path| fs::symlink_metadata(path).is_ok())
+    .collect()
+}
+
 fn recorded(records: &Path, name: &OsStr) -> Option<u64> {
   fs::read_to_string(records.join(name)).ok()?.trim().parse().ok()
 }

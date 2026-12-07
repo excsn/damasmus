@@ -33,6 +33,21 @@ fn holds_profile_dir(dir: &Path) -> bool {
   subdirs(dir).any(|child| is_profile_dir(&child) || subdirs(&child).any(|inner| is_profile_dir(&inner)))
 }
 
+/// The profile dirs of a target dir, sorted: `debug`, `release` and the same under each
+/// target triple.
+pub fn profile_dirs(target: &Path) -> Vec<PathBuf> {
+  let mut found = Vec::new();
+  for child in subdirs(target) {
+    if is_profile_dir(&child) {
+      found.push(child);
+    } else {
+      found.extend(subdirs(&child).filter(|inner| is_profile_dir(inner)));
+    }
+  }
+  found.sort();
+  found
+}
+
 /// Whether `dir` holds a `CACHEDIR.TAG` whose comment says Cargo wrote it. Cargo 1.98 no
 /// longer writes `.rustc_info.json` into a target dir, so the tag is the marker that holds.
 fn is_cargo_tagged(dir: &Path) -> bool {

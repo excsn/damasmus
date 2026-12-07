@@ -39,3 +39,223 @@ async fn a_registry_crates_incremental_directory_is_left_alone() {
   assert_eq!(report.removed_units, 0, "{report:?}");
   assert!(source.exists());
 }
+
+/// Writes a unit's records as Cargo does. `fingerprint` 0 leaves out the fingerprint file,
+/// as Cargo does while the unit compiles.
+fn unit(profile: &Path, dir: &str, fingerprint: u64, deps: &[u64], age_seconds: u64) {
+  let records = profile.join(".fingerprint").join(dir);
+  let deps: Vec<String> = deps.iter().map(|d| format!("[1,\"dep\",false,{d}]")).collect();
+  write(&records.join("lib-x.json"), format!("{{\"rustc\":1,\"deps\":[{}],\"local\":[]}}", deps.join(",")).as_bytes());
+  age(&records.join("lib-x.json"), age_seconds);
+  if fingerprint != 0 {
+    let hex: String = fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    write(&records.join("lib-x"), hex.as_bytes());
+    age(&records.join("lib-x"), age_seconds);
+  }
+}
+
+struct Built {
+  _dir: tempfile::TempDir,
+  root: std::path::PathBuf,
+  profile: std::path::PathBuf,
+}
+
+/// A target dir where `leaf` was compiled now and needs `mid` and `mid_build`, compiled a
+/// month ago. `old_mid` and `old_dep`, also a month old, are what `mid` was before its
+/// features changed.
+fn built() -> Built {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("roots");
+  let target = root.join("p/target");
+  let profile = target.join("debug");
+  write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  unit(&profile, "leaf-aaaaaaaaaaaaaaaa", 10, &[20, 30], 0);
+  unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[], 30 * DAY);
+  unit(&profile, "mid_build-cccccccccccccccc", 30, &[], 30 * DAY);
+  unit(&profile, "old_mid-eeeeeeeeeeeeeeee", 50, &[60], 30 * DAY);
+  unit(&profile, "old_dep-ffffffffffffffff", 60, &[], 30 * DAY);
+  for live in ["deps/libleaf-aaaaaaaaaaaaaaaa.rlib", "deps/libmid-bbbbbbbbbbbbbbbb.rlib", "deps/libmid-bbbbbbbbbbbbbbbb.rmeta", "deps/mid-bbbbbbbbbbbbbbbb.d", "build/mid_build-cccccccccccccccc/out/gen.rs"] {
+    write(&profile.join(live), b"in use");
+    age(&profile.join(live), 30 * DAY);
+  }
+  write(&profile.join("deps/libold_mid-eeeeeeeeeeeeeeee.rlib"), &[1u8; 1000]);
+  write(&profile.join("deps/old_mid-eeeeeeeeeeeeeeee.d"), b"deps");
+  write(&profile.join("deps/libold_dep-ffffffffffffffff.rlib"), &[2u8; 500]);
+  write(&profile.join("examples/demo-eeeeeeeeeeeeeeee"), &[3u8; 300]);
+  write(&profile.join("build/old_dep-ffffffffffffffff/out/generated.rs"), &[4u8; 2000]);
+  fs::hard_link(profile.join("deps/libold_mid-eeeeeeeeeeeeeeee.rlib"), profile.join("libold_mid.rlib")).unwrap();
+  Built { _dir: dir, root, profile }
+}
+
+const STALE: [&str; 7] = [
+  ".fingerprint/old_mid-eeeeeeeeeeeeeeee",
+  ".fingerprint/old_dep-ffffffffffffffff",
+  "deps/libold_mid-eeeeeeeeeeeeeeee.rlib",
+  "deps/old_mid-eeeeeeeeeeeeeeee.d",
+  "deps/libold_dep-ffffffffffffffff.rlib",
+  "examples/demo-eeeeeeeeeeeeeeee",
+  "build/old_dep-ffffffffffffffff",
+];
+
+const NEEDED: [&str; 8] = [
+  ".fingerprint/leaf-aaaaaaaaaaaaaaaa",
+  ".fingerprint/mid-bbbbbbbbbbbbbbbb",
+  ".fingerprint/mid_build-cccccccccccccccc",
+  "deps/libleaf-aaaaaaaaaaaaaaaa.rlib",
+  "deps/libmid-bbbbbbbbbbbbbbbb.rlib",
+  "deps/libmid-bbbbbbbbbbbbbbbb.rmeta",
+  "deps/mid-bbbbbbbbbbbbbbbb.d",
+  "build/mid_build-cccccccccccccccc/out/gen.rs",
+];
+
+fn present(b: &Built, paths: &[&str]) -> Vec<bool> {
+  paths.iter().map(|p| b.profile.join(p).exists()).collect()
+}
+
+#[tokio::test]
+async fn units_no_recent_compile_needed_are_removed_and_what_one_needs_is_kept() {
+  let b = built();
+  let planned = prune(&PruneOptions { dry_run: true, ..options(&b.root) }).await.unwrap();
+  assert_eq!(planned.removed_artifact_units, 2, "{planned:?}");
+  assert_eq!(present(&b, &STALE), [true; 7], "a dry run removes nothing");
+
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert_eq!(done.removed_artifact_units, 2);
+  assert_eq!(done.removed_artifact_bytes, planned.removed_artifact_bytes);
+  assert!((2800..3800).contains(&done.removed_artifact_bytes), "the rlib a link outside deps still holds frees nothing: {done:?}");
+  assert_eq!(present(&b, &STALE), [false; 7]);
+  assert_eq!(present(&b, &NEEDED), [true; 8], "old units a recent compile depends on stay");
+  assert!(b.profile.join("libold_mid.rlib").exists());
+  assert_eq!((done.busy_targets, done.unsettled_targets), (0, 0));
+}
+
+#[tokio::test]
+async fn a_target_dir_a_build_holds_is_left_alone() {
+  use std::os::fd::AsRawFd;
+  let b = built();
+  let stale_object = b.profile.join("deps/mid-bbbbbbbbbbbbbbbb.1cgu.1old.rcgu.o");
+  write(&stale_object, &[0xcf, 0xfa, 0xed, 0xfe]);
+  write(&b.profile.join(".cargo-lock"), b"");
+  let building = fs::File::open(b.profile.join(".cargo-lock")).unwrap();
+  // SAFETY: flock on a descriptor this test owns.
+  assert_eq!(unsafe { libc::flock(building.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+  let held = prune(&options(&b.root)).await.unwrap();
+  assert_eq!((held.busy_targets, held.removed_artifact_units, held.removed_objects), (1, 0, 0), "{held:?}");
+  assert_eq!(present(&b, &STALE), [true; 7]);
+  assert!(stale_object.exists());
+
+  drop(building);
+  let free = prune(&options(&b.root)).await.unwrap();
+  assert_eq!((free.busy_targets, free.removed_artifact_units), (0, 2), "{free:?}");
+}
+
+#[tokio::test]
+async fn units_are_left_alone_while_the_last_build_stopped_halfway() {
+  let b = built();
+  fs::remove_file(b.profile.join(".fingerprint/mid-bbbbbbbbbbbbbbbb/lib-x")).unwrap();
+
+  let report = prune(&options(&b.root)).await.unwrap();
+  assert_eq!((report.unsettled_targets, report.removed_artifact_units), (1, 0), "{report:?}");
+  assert_eq!(present(&b, &STALE), [true; 7], "leaf names a fingerprint of mid that no unit has, so what leaf needs is not known");
+}
+
+mod with_cargo {
+  use super::*;
+  use std::path::PathBuf;
+  use std::process::Command;
+
+  const DAMASMUS: &str = env!("CARGO_BIN_EXE_damasmus");
+
+  fn text(path: &Path, text: &str) {
+    write(path, text.as_bytes());
+  }
+
+  fn build(root: &Path) -> String {
+    let out = Command::new("cargo")
+      .args(["build", "-v", "--offline"])
+      .current_dir(root.join("app"))
+      .env("RUSTC_WRAPPER", DAMASMUS)
+      .env("DAMASMUS_MODE", "local")
+      .env("DAMASMUS_STORE", root.join("store"))
+      .env("DAMASMUS_STATE_DIR", root.join("state"))
+      .env("CARGO_TARGET_DIR", root.join("app/target"))
+      .env("CARGO_INCREMENTAL", "1")
+      .env_remove("RUSTFLAGS")
+      .output()
+      .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "cargo failed:\n{stderr}");
+    stderr
+  }
+
+  fn in_deps(deps: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    fs::read_dir(deps)
+      .unwrap()
+      .map(|e| e.unwrap().path())
+      .filter(|p| matches(&p.file_name().unwrap().to_string_lossy()))
+      .collect()
+  }
+
+  /// Builds a binary and a library it depends on through several edits, then once more with
+  /// the library's features changed, which gives both units new hashes.
+  #[tokio::test]
+  async fn a_pruned_target_dir_is_still_fresh_and_its_binary_keeps_its_debug_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    text(&root.join("shared/Cargo.toml"), "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nloud = []\n");
+    text(&root.join("shared/src/lib.rs"), "pub fn word() -> &'static str { \"one\" }\n");
+    text(
+      &root.join("app/Cargo.toml"),
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    text(&root.join("app/src/main.rs"), "fn main() { println!(\"{}\", shared::word()); }\n");
+    build(&root);
+    for word in ["two", "three"] {
+      text(&root.join("shared/src/lib.rs"), &format!("pub fn word() -> &'static str {{ \"{word}\" }}\n"));
+      text(&root.join("app/src/main.rs"), &format!("fn main() {{ println!(\"{{}} {word}\", shared::word()); }}\n"));
+      build(&root);
+    }
+    let deps = root.join("app/target/debug/deps");
+    let first_units = in_deps(&deps, |name| name.ends_with(".d"));
+
+    std::thread::sleep(Duration::from_millis(1200));
+    let features_changed = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(1200));
+    text(
+      &root.join("app/Cargo.toml"),
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = { path = \"../shared\", features = [\"loud\"] }\n",
+    );
+    build(&root);
+    let objects_before = in_deps(&deps, |name| name.ends_with(".rcgu.o")).len();
+
+    let report = prune(&PruneOptions {
+      roots: vec![root.join("app")],
+      threads: 2,
+      older_than: features_changed.elapsed().unwrap(),
+      dry_run: false,
+    })
+    .await
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.busy_targets, report.unsettled_targets), (0, 0), "{report:?}");
+    assert_eq!(report.removed_artifact_units, first_units.len(), "the units from before the feature change: {report:?}");
+    assert!(first_units.iter().all(|d| !d.exists()));
+
+    let again = build(&root);
+    assert!(!again.contains("Compiling") && !again.contains("Running `"), "everything Cargo needs is still there:\n{again}");
+    let ran = Command::new(root.join("app/target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "three three");
+
+    if cfg!(target_os = "macos") {
+      let exe = in_deps(&deps, |name| name.starts_with("app-") && !name.contains('.')).pop().unwrap();
+      let named = damasmus::debugmap::object_names(&exe).unwrap().unwrap();
+      assert!(!named.is_empty());
+      assert!(named.iter().all(|object| deps.join(object).is_file()), "an object the binary's debug map names is gone");
+      let objects_after = in_deps(&deps, |name| name.ends_with(".rcgu.o")).len();
+      assert_eq!(objects_after, named.len(), "{objects_before} object files before, only the named ones after");
+      assert!(report.removed_objects > 0, "{report:?}");
+    }
+  }
+}

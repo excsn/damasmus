@@ -69,12 +69,13 @@ enum Command {
   },
   /// Undo install: restore the previous rustc-wrapper and remove the supervised server.
   Uninstall,
-  /// Remove incremental compilation state of crates not rebuilt recently.
+  /// Remove what no recent build used: incremental state of crates not rebuilt lately, units
+  /// nothing compiled lately needs and object files no debug map names.
   Prune {
     roots: Vec<PathBuf>,
     #[arg(long)]
     dry_run: bool,
-    /// Remove units whose newest file is older than this many days. Overrides the config.
+    /// How many days count as recent. Overrides the config.
     #[arg(long)]
     older_than_days: Option<u64>,
   },
@@ -441,6 +442,22 @@ async fn run(cli: Cli) -> Result<(), String> {
         human(r.removed_bytes)
       );
       println!("Kept {} units", r.kept_units);
+      println!(
+        "{verb} {} units no compile in {} days needed, {}",
+        r.removed_artifact_units,
+        older_than.as_secs() / 86_400,
+        human(r.removed_artifact_bytes)
+      );
+      println!("{verb} {} object files no debug map names, {}", r.removed_objects, human(r.removed_object_bytes));
+      if r.removed_shadow_links > 0 {
+        println!("{verb} {} leftover links in .damasmus, {}", r.removed_shadow_links, human(r.removed_shadow_bytes));
+      }
+      if r.busy_targets > 0 || r.unsettled_targets > 0 {
+        println!(
+          "Skipped: {} target dirs with a build running, {} whose last build stopped halfway",
+          r.busy_targets, r.unsettled_targets
+        );
+      }
       println!("Errors: {}", r.errors.len());
       print_errors(&r.errors);
     }
