@@ -40,7 +40,7 @@ Runs on macOS (APFS) and Linux (Btrfs, XFS).
 
 * **Measures** every Cargo target dir under the roots you give it: where the bytes go and how many are duplicates.
 * **Dedups** identical artifacts across target dirs by replacing them with copy-on-write clones. Cargo still sees the target dirs as fresh.
-* **Prunes** what no recent build used, so a target dir stops growing with every rebuild: incremental state of crates you haven't built in a while, units left behind when versions or features changed and the object files each macOS rebuild leaves in `deps/`. With `roots` in the config the server does it every hour and skips a target dir while a build is running there.
+* **Prunes** what no recent build used, so a target dir stops growing with every rebuild: incremental state of crates you haven't built in a while, units left behind when versions or features changed and the object files each macOS rebuild leaves in `deps/`. The server does it every hour for every target dir a build ran in and skips one while a build is running there.
 * **Caches rustc** as Cargo's `RUSTC_WRAPPER`. Library, proc-macro and build-script compiles, incremental ones included, go into one store that every project on the machine shares, so a dependency built once is reused everywhere.
 
 ## Commands
@@ -52,7 +52,7 @@ Each command has its own chapter in [README.USAGE.md](README.USAGE.md).
 | See where the disk under your target dirs goes | `damasmus measure` |
 | Free the space duplicate artifacts take | `damasmus dedup` |
 | Free what builds leave behind in a target dir | `damasmus prune` |
-| Have that done every hour | `roots` in the config, with a server running |
+| Have that done every hour | a running server does it for every target dir you build in |
 | Stop recompiling the same dependencies in every project | `damasmus install` |
 | Keep the cache server running from login | `damasmus install --server` |
 | Go back to the wrapper you had before | `damasmus uninstall` |

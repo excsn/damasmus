@@ -52,7 +52,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
 * **Remapped path**: a path rustc writes in a different form. DamasMus has the workspace written as `.` and the target dir as `target/<profile>`, so outputs match across checkouts.
 * **Server mode**: the default. A long-running `damasmus server` keeps file digests in memory. Wrappers start it on their own.
 * **Local mode**: `DAMASMUS_MODE=local`. Each wrapper works on the store by itself, alongside any server.
-* **State dir**: memo, journal, stats log, telemetry log, server socket and locks. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
+* **State dir**: memo, journal, stats log, telemetry log, the record of target dirs builds ran in, server socket and locks. `~/Library/Caches/damasmus` on macOS, `~/.cache/damasmus` on Linux.
 
 ## Quick Start
 
@@ -186,17 +186,22 @@ After a build that stopped halfway, on a compile error for example, Cargo's reco
 
 ### Pruning on a Schedule
 
-```yaml
-roots: [~/excsn, ~/projects]
-prune:
-  everyMins: 60
-```
-
-The server prunes the target dirs under `roots` once `prune.everyMins` have passed since it last did. It needs `roots` in the config and prunes nothing without them. `everyMins: 0` turns it off. The time of the last prune is kept in the state dir, so a server that wrappers start on demand and that exits when idle still prunes when one is due. The server reads the config when it starts, so restart it after a change: `damasmus server --stop`.
-
 ```sh
+ls ~/Library/Caches/damasmus/targets
 damasmus server --status
 ```
+
+The server prunes by itself and needs no config. Every build through the wrapper records the target dir it ran in, as one small file under `targets/` in the state dir. Once `prune.everyMins` (60 by default) have passed since the last prune, the server prunes every recorded target dir. A target dir that was deleted or moved drops out of the record at the next prune. A build at its new path records it again.
+
+```yaml
+roots: [~/builds-made-without-the-wrapper]
+prune:
+  everyMins: 15
+```
+
+Target dirs under `roots` are pruned as well, which covers ones the wrapper never built in. `everyMins: 0` turns scheduled pruning off. The time of the last prune is kept in the state dir, so a server that wrappers start on demand and that exits when idle still prunes when one is due. The server reads the config when it starts, so restart it after a change: `damasmus server --stop`.
+
+`damasmus server --status` says what it has done:
 
 ```text
 pid 90731 up 60 s
@@ -376,7 +381,7 @@ damasmus server --stop
 damasmus server --idle-secs 3600
 ```
 
-Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. Beside answering wrappers it runs store GC every 10 minutes and [prunes the configured roots](#pruning-on-a-schedule). It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
+Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. Beside answering wrappers it runs store GC every 10 minutes and [prunes the target dirs builds ran in](#pruning-on-a-schedule). It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
 
 The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`.
 
