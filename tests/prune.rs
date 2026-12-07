@@ -61,8 +61,8 @@ struct Built {
 }
 
 /// A target dir where `leaf` was compiled now and needs `mid` and `mid_build`, compiled a
-/// month ago. `old_mid` and `old_dep`, also a month old, are what `mid` was before its
-/// features changed.
+/// month ago. The `eeee` and `ffff` units are what `mid` and `mid_build` were before their
+/// features changed, compiled ten days earlier still.
 fn built() -> Built {
   let dir = tempfile::tempdir().unwrap();
   let root = dir.path().join("roots");
@@ -72,29 +72,29 @@ fn built() -> Built {
   unit(&profile, "leaf-aaaaaaaaaaaaaaaa", 10, &[20, 30], 0);
   unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[], 30 * DAY);
   unit(&profile, "mid_build-cccccccccccccccc", 30, &[], 30 * DAY);
-  unit(&profile, "old_mid-eeeeeeeeeeeeeeee", 50, &[60], 30 * DAY);
-  unit(&profile, "old_dep-ffffffffffffffff", 60, &[], 30 * DAY);
+  unit(&profile, "mid-eeeeeeeeeeeeeeee", 50, &[60], 40 * DAY);
+  unit(&profile, "mid_build-ffffffffffffffff", 60, &[], 40 * DAY);
   for live in ["deps/libleaf-aaaaaaaaaaaaaaaa.rlib", "deps/libmid-bbbbbbbbbbbbbbbb.rlib", "deps/libmid-bbbbbbbbbbbbbbbb.rmeta", "deps/mid-bbbbbbbbbbbbbbbb.d", "build/mid_build-cccccccccccccccc/out/gen.rs"] {
     write(&profile.join(live), b"in use");
     age(&profile.join(live), 30 * DAY);
   }
-  write(&profile.join("deps/libold_mid-eeeeeeeeeeeeeeee.rlib"), &[1u8; 1000]);
-  write(&profile.join("deps/old_mid-eeeeeeeeeeeeeeee.d"), b"deps");
-  write(&profile.join("deps/libold_dep-ffffffffffffffff.rlib"), &[2u8; 500]);
+  write(&profile.join("deps/libmid-eeeeeeeeeeeeeeee.rlib"), &[1u8; 1000]);
+  write(&profile.join("deps/mid-eeeeeeeeeeeeeeee.d"), b"deps");
+  write(&profile.join("deps/libmid_build-ffffffffffffffff.rlib"), &[2u8; 500]);
   write(&profile.join("examples/demo-eeeeeeeeeeeeeeee"), &[3u8; 300]);
-  write(&profile.join("build/old_dep-ffffffffffffffff/out/generated.rs"), &[4u8; 2000]);
-  fs::hard_link(profile.join("deps/libold_mid-eeeeeeeeeeeeeeee.rlib"), profile.join("libold_mid.rlib")).unwrap();
+  write(&profile.join("build/mid_build-ffffffffffffffff/out/generated.rs"), &[4u8; 2000]);
+  fs::hard_link(profile.join("deps/libmid-eeeeeeeeeeeeeeee.rlib"), profile.join("libold_mid.rlib")).unwrap();
   Built { _dir: dir, root, profile }
 }
 
 const STALE: [&str; 7] = [
-  ".fingerprint/old_mid-eeeeeeeeeeeeeeee",
-  ".fingerprint/old_dep-ffffffffffffffff",
-  "deps/libold_mid-eeeeeeeeeeeeeeee.rlib",
-  "deps/old_mid-eeeeeeeeeeeeeeee.d",
-  "deps/libold_dep-ffffffffffffffff.rlib",
+  ".fingerprint/mid-eeeeeeeeeeeeeeee",
+  ".fingerprint/mid_build-ffffffffffffffff",
+  "deps/libmid-eeeeeeeeeeeeeeee.rlib",
+  "deps/mid-eeeeeeeeeeeeeeee.d",
+  "deps/libmid_build-ffffffffffffffff.rlib",
   "examples/demo-eeeeeeeeeeeeeeee",
-  "build/old_dep-ffffffffffffffff",
+  "build/mid_build-ffffffffffffffff",
 ];
 
 const NEEDED: [&str; 8] = [
@@ -128,6 +128,55 @@ async fn units_no_recent_compile_needed_are_removed_and_what_one_needs_is_kept()
   assert_eq!(present(&b, &NEEDED), [true; 8], "old units a recent compile depends on stay");
   assert!(b.profile.join("libold_mid.rlib").exists());
   assert_eq!((done.busy_targets, done.unsettled_targets), (0, 0));
+}
+
+#[tokio::test]
+async fn an_old_unit_no_later_compile_replaced_is_kept() {
+  let b = built();
+  unit(&b.profile, "tool-9999999999999999", 70, &[], 40 * DAY);
+  write(&b.profile.join("deps/tool-9999999999999999"), b"a test binary nobody rebuilt in a while");
+
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert_eq!(done.removed_artifact_units, 2, "{done:?}");
+  assert!(b.profile.join(".fingerprint/tool-9999999999999999").exists());
+  assert!(b.profile.join("deps/tool-9999999999999999").exists());
+}
+
+/// Writes a unit's records with the names Cargo gives them: `lib-<target>` for the unit and
+/// the target's name on each dependency. `fingerprint` 0 leaves out the fingerprint file.
+fn named_unit(profile: &Path, dir: &str, target: &str, fingerprint: u64, deps: &[(&str, u64)], age_seconds: u64) {
+  let records = profile.join(".fingerprint").join(dir);
+  let deps: Vec<String> = deps.iter().map(|(name, d)| format!("[1,\"{name}\",false,{d}]")).collect();
+  let json = records.join(format!("lib-{target}.json"));
+  write(&json, format!("{{\"rustc\":1,\"deps\":[{}],\"local\":[]}}", deps.join(",")).as_bytes());
+  age(&json, age_seconds);
+  if fingerprint != 0 {
+    let hex: String = fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    write(&records.join(format!("lib-{target}")), hex.as_bytes());
+    age(&records.join(format!("lib-{target}")), age_seconds);
+  }
+}
+
+/// `mid` compiled and got a new fingerprint, then `leaf` failed to compile: its records
+/// still name the fingerprint `mid` had before.
+#[tokio::test]
+async fn after_a_build_that_stopped_halfway_a_dependency_is_found_by_its_name() {
+  let dir = tempfile::tempdir().unwrap();
+  let target = dir.path().join("p/target");
+  let profile = target.join("debug");
+  write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  named_unit(&profile, "leaf-aaaaaaaaaaaaaaaa", "leaf", 0, &[("mid", 20)], 0);
+  named_unit(&profile, "mid-bbbbbbbbbbbbbbbb", "mid", 21, &[("base", 40)], 0);
+  named_unit(&profile, "mid-eeeeeeeeeeeeeeee", "mid", 50, &[], 40 * DAY);
+  named_unit(&profile, "base-1111111111111111", "base", 40, &[], 20 * DAY);
+  named_unit(&profile, "base-2222222222222222", "base", 41, &[], 40 * DAY);
+
+  let done = prune(&options(dir.path())).await.unwrap();
+  assert_eq!((done.unsettled_targets, done.removed_artifact_units), (0, 1), "{done:?}");
+  let kept = |unit: &str| profile.join(".fingerprint").join(unit).exists();
+  assert!(!kept("base-2222222222222222"), "an older build of base that nothing names");
+  assert!(kept("mid-eeeeeeeeeeeeeeee"), "leaf names a mid by a fingerprint that is gone, so every mid stays");
+  assert!(kept("mid-bbbbbbbbbbbbbbbb") && kept("base-1111111111111111") && kept("leaf-aaaaaaaaaaaaaaaa"));
 }
 
 #[tokio::test]
@@ -457,7 +506,8 @@ mod from_the_command_line {
     assert!(said.contains(&format!("working on the current directory, {}", root.display())), "{said}");
 
     let dedup = here(&["dedup", "--dry-run"]);
-    assert!(!dedup.status.success());
-    assert!(text(&dedup.stderr).contains("no roots given"), "dedup works on the directories it is given or on roots: {}", text(&dedup.stderr));
+    assert!(dedup.status.success(), "{}", text(&dedup.stderr));
+    assert!(text(&dedup.stderr).contains(&format!("working on the current directory, {}", root.display())), "{}", text(&dedup.stderr));
+    assert!(text(&dedup.stdout).contains("Duplicate groups: 0"), "{}", text(&dedup.stdout));
   }
 }

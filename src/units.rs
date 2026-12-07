@@ -19,8 +19,11 @@ pub struct Unit {
   pub dir: PathBuf,
   /// The newest modification time among the unit's records: when Cargo last ran its compile.
   pub compiled: SystemTime,
-  /// The fingerprints of its dependencies, as its records hold them.
-  deps: Vec<String>,
+  /// Each dependency as its records hold it: its fingerprint and the name it is used under.
+  deps: Vec<(String, String)>,
+  /// The unit's records by name, `<kind>-<target>` each: `lib-serde`, `test-lib-serde`,
+  /// `build-script-build-script-build`.
+  records: Vec<String>,
 }
 
 impl Unit {
@@ -51,17 +54,18 @@ fn invalid(path: &Path, what: &str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidData, format!("{}: {what}", path.display()))
 }
 
-/// The dependency fingerprints in a `.json` record: the fourth item of each entry of `deps`,
-/// written as Cargo writes a fingerprint to its own file, the bytes of the number in
-/// little-endian order as hex.
-fn dependencies(path: &Path) -> io::Result<Vec<String>> {
+/// The dependencies in a `.json` record, each entry of `deps` as a fingerprint and a name.
+/// The fingerprint is the entry's fourth item, written as Cargo writes a fingerprint to its
+/// own file: the bytes of the number in little-endian order as hex. The name is its second.
+fn dependencies(path: &Path) -> io::Result<Vec<(String, String)>> {
   let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(|e| invalid(path, &e.to_string()))?;
   let deps = record.get("deps").and_then(|d| d.as_array()).ok_or_else(|| invalid(path, "no deps list"))?;
   deps
     .iter()
     .map(|dep| {
       let fingerprint = dep.get(3).and_then(|f| f.as_u64()).ok_or_else(|| invalid(path, "a dependency without a fingerprint"))?;
-      Ok(fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
+      let name = dep.get(1).and_then(|n| n.as_str()).ok_or_else(|| invalid(path, "a dependency without a name"))?;
+      Ok((fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect(), name.to_string()))
     })
     .collect()
 }
@@ -83,6 +87,7 @@ impl Units {
           dir: unit_dir.path(),
           compiled: SystemTime::UNIX_EPOCH,
           deps: Vec::new(),
+          records: Vec::new(),
         };
         let mut fingerprints = Vec::new();
         for record in std::fs::read_dir(unit_dir.path())? {
@@ -91,8 +96,9 @@ impl Units {
           unit.compiled = unit.compiled.max(record.metadata()?.modified()?);
           let name = record.file_name();
           let name = name.to_string_lossy();
-          if name.ends_with(".json") {
+          if let Some(record) = name.strip_suffix(".json") {
             unit.deps.extend(dependencies(&path)?);
+            unit.records.push(record.to_string());
           } else if path.with_added_extension("json").is_file() {
             let fingerprint = std::fs::read_to_string(&path)?;
             let fingerprint = fingerprint.trim();
@@ -116,8 +122,12 @@ impl Units {
   }
 
   /// The units compiled at or after `since` and every unit those depend on, by index into
-  /// [`Units::all`]. `None` when one of them names a dependency no unit has the fingerprint
-  /// of, which a build that stopped halfway leaves: what such a unit needs is then not known.
+  /// [`Units::all`].
+  ///
+  /// A build that stopped halfway leaves records naming a fingerprint no unit has any more:
+  /// the dependency was compiled again and the unit that uses it was not. Such a dependency
+  /// is taken by name, as every unit that has a record for a target of that name. `None`
+  /// when no unit has one, since what the unit needs is then not known.
   pub fn needed_since(&self, since: SystemTime) -> Option<HashSet<usize>> {
     let mut needed = HashSet::new();
     let mut pending: Vec<usize> = (0..self.units.len()).filter(|&i| self.units[i].compiled >= since).collect();
@@ -125,11 +135,55 @@ impl Units {
       if !needed.insert(index) {
         continue;
       }
-      for dep in &self.units[index].deps {
-        pending.push(*self.by_fingerprint.get(dep)?);
+      for (fingerprint, name) in &self.units[index].deps {
+        match self.by_fingerprint.get(fingerprint) {
+          Some(&dep) => pending.push(dep),
+          None => {
+            let named = self.named(name);
+            if named.is_empty() {
+              return None;
+            }
+            pending.extend(named);
+          }
+        }
       }
     }
     Some(needed)
+  }
+
+  /// The units with a record for a target called `name`. A record is `<kind>-<target>` and
+  /// Cargo writes a build script's target as `build-script-build` where a dependency names
+  /// it `build_script_build`.
+  fn named(&self, name: &str) -> Vec<usize> {
+    let endings = [format!("-{name}"), format!("-{}", name.replace('_', "-"))];
+    (0..self.units.len())
+      .filter(|&i| self.units[i].records.iter().any(|record| endings.iter().any(|ending| record.ends_with(ending))))
+      .collect()
+  }
+
+  /// The units a later compile replaced, by index into [`Units::all`]: another unit in the
+  /// same profile dir has the same package and records and was compiled after it. That is
+  /// what a change of version, features or flags leaves behind.
+  pub fn replaced(&self) -> HashSet<usize> {
+    let mut newest: HashMap<(Option<&Path>, &str, Vec<&str>), usize> = HashMap::new();
+    let mut replaced = HashSet::new();
+    for (index, unit) in self.units.iter().enumerate() {
+      let name = unit.dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+      let package = name.rsplit_once('-').map_or(name, |(package, _)| package);
+      let mut records: Vec<&str> = unit.records.iter().map(String::as_str).collect();
+      records.sort();
+      let profile = unit.dir.parent().and_then(Path::parent);
+      match newest.entry((profile, package, records)) {
+        std::collections::hash_map::Entry::Vacant(first) => {
+          first.insert(index);
+        }
+        std::collections::hash_map::Entry::Occupied(mut other) => {
+          let later = (unit.compiled, &unit.dir) > (self.units[*other.get()].compiled, &self.units[*other.get()].dir);
+          replaced.insert(if later { other.insert(index) } else { index });
+        }
+      }
+    }
+    replaced
   }
 }
 
@@ -211,6 +265,61 @@ mod tests {
     let units = Units::read(&[profile]).unwrap();
     assert_eq!(units.needed_since(SystemTime::now() - 14 * DAY), None, "mid is compiling: its fingerprint is gone");
     assert!(units.needed_since(SystemTime::now() + DAY).is_some_and(|needed| needed.is_empty()), "an old unit's stale record is not asked about");
+  }
+
+  /// Writes a unit's records with the names Cargo gives them: `<kind>-<target>` for the
+  /// unit and the target's name on each dependency.
+  fn write_named(profile: &Path, dir: &str, record: &str, fingerprint: u64, deps: &[(&str, u64)], age: Duration) {
+    let unit = profile.join(".fingerprint").join(dir);
+    std::fs::create_dir_all(&unit).unwrap();
+    let deps: Vec<String> = deps.iter().map(|(name, d)| format!("[1,\"{name}\",false,{d}]")).collect();
+    let mut files = vec![unit.join(format!("{record}.json"))];
+    std::fs::write(&files[0], format!("{{\"rustc\":1,\"deps\":[{}],\"local\":[]}}", deps.join(","))).unwrap();
+    if fingerprint != 0 {
+      let hex: String = fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+      std::fs::write(unit.join(record), hex).unwrap();
+      files.push(unit.join(record));
+    }
+    let when = SystemTime::now() - age;
+    for file in files {
+      std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+    }
+  }
+
+  #[test]
+  fn a_dependency_whose_fingerprint_is_gone_is_found_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("debug");
+    write_named(&profile, "leaf-aaaaaaaaaaaaaaaa", "lib-leaf", 0, &[("mid", 20), ("build_script_build", 70)], Duration::ZERO);
+    write_named(&profile, "mid-bbbbbbbbbbbbbbbb", "lib-mid", 21, &[("base_lib", 40)], Duration::ZERO);
+    write_named(&profile, "mid-eeeeeeeeeeeeeeee", "lib-mid", 50, &[("base_lib", 41)], 30 * DAY);
+    write_named(&profile, "base-dddddddddddddddd", "lib-base_lib", 42, &[], 30 * DAY);
+    write_named(&profile, "leaf-1111111111111111", "build-script-build-script-build", 71, &[], 30 * DAY);
+    write_named(&profile, "leaf-2222222222222222", "run-build-script-build-script-build", 72, &[], 30 * DAY);
+    write_named(&profile, "other-ffffffffffffffff", "lib-other", 60, &[], 30 * DAY);
+
+    let units = Units::read(&[profile]).unwrap();
+    let needed = units.needed_since(SystemTime::now() - 14 * DAY).expect("every dependency has a unit of its name");
+    assert_eq!(
+      dirs(&units, &needed),
+      ["base-dddddddddddddddd", "leaf-1111111111111111", "leaf-2222222222222222", "leaf-aaaaaaaaaaaaaaaa", "mid-bbbbbbbbbbbbbbbb", "mid-eeeeeeeeeeeeeeee"]
+    );
+  }
+
+  #[test]
+  fn a_unit_is_replaced_only_by_a_later_compile_of_the_same_target_in_the_same_profile_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("debug");
+    let cross = dir.path().join("aarch64-apple-darwin/debug");
+    write_named(&host, "mid-bbbbbbbbbbbbbbbb", "lib-mid", 20, &[], 10 * DAY);
+    write_named(&host, "mid-eeeeeeeeeeeeeeee", "lib-mid", 50, &[], 40 * DAY);
+    write_named(&host, "mid-cccccccccccccccc", "test-lib-mid", 51, &[], 40 * DAY);
+    write_named(&host, "solo-9999999999999999", "lib-solo", 60, &[], 40 * DAY);
+    write_named(&host, "macros-1111111111111111", "lib-macros", 70, &[], 40 * DAY);
+    write_named(&cross, "macros-2222222222222222", "lib-macros", 71, &[], 10 * DAY);
+
+    let units = Units::read(&[host, cross]).unwrap();
+    assert_eq!(dirs(&units, &units.replaced()), ["mid-eeeeeeeeeeeeeeee"]);
   }
 
   #[test]

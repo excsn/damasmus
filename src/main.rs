@@ -26,6 +26,8 @@ enum Command {
   },
   /// Replace exact duplicates in deps/ and build/ with copy-on-write clones of one copy.
   Dedup {
+    /// Directories to search. Defaults to `roots` from the config and the target dirs builds
+    /// have run in, or the current directory when there are none of either.
     roots: Vec<PathBuf>,
     /// Report what would be replaced and change nothing.
     #[arg(long)]
@@ -126,17 +128,6 @@ enum CacheCommand {
   },
 }
 
-fn roots(given: Vec<PathBuf>, config: &Config) -> Result<Vec<PathBuf>, String> {
-  let roots = if given.is_empty() { config.roots() } else { given };
-  if roots.is_empty() {
-    return Err(format!(
-      "no roots given and none in {}",
-      damasmus::config::config_path().display()
-    ));
-  }
-  Ok(roots)
-}
-
 /// The directories a command that needs none named works on: the ones given, else `roots`
 /// from the config with every target dir a build has recorded, else the current directory.
 /// It says so on stderr when it falls back to the current directory.
@@ -233,7 +224,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       list,
     } => {
       let options = damasmus::dedup::DedupOptions {
-        roots: roots(given, &config)?,
+        roots: roots_or_recorded(given, &config)?,
         state_dir: config.state_dir(),
         threads,
         min_age: min_age_secs.map_or_else(|| config.min_age(), Duration::from_secs),
@@ -478,7 +469,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       );
       println!("Kept {} units", r.kept_units);
       println!(
-        "{verb} {} units no compile in {} days needed, {}",
+        "{verb} {} replaced units no compile in {} days needed, {}",
         r.removed_artifact_units,
         older_than.as_secs() / 86_400,
         human(r.removed_artifact_bytes)

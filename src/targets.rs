@@ -34,11 +34,11 @@ fn profile_of(out_dir: &Path) -> Option<&Path> {
 
 /// The target dir an `--out-dir` sits in, for a compile whose `--target` is `triple`.
 ///
-/// It is read from Cargo's layout: the out-dir sits in a profile dir, and the profile dir
-/// sits in the target dir or, when the compile names a target, in the directory named after
-/// it inside the target dir. The tag does not settle it. Cargo tags the triple's directory
-/// too, and it tags neither when the target dir was there before it. The result counts when
-/// it carries the tag or the profile dir holds Cargo's `.fingerprint`. An out-dir of another
+/// It is read from Cargo's layout. The out-dir sits in a profile dir. The profile dir sits
+/// in the target dir or, when the compile names a target, in the directory named after it
+/// inside the target dir. The tag does not settle it: Cargo tags the triple's directory too
+/// and tags neither when the target dir was there before it. The result counts when it
+/// carries the tag or the profile dir holds Cargo's `.fingerprint`. An out-dir of another
 /// shape falls back to [`of_out_dir`].
 pub fn target_dir(out_dir: &Path, triple: Option<&str>) -> Option<PathBuf> {
   let Some(profile) = profile_of(out_dir) else { return of_out_dir(out_dir) };
@@ -83,21 +83,23 @@ fn records(state_dir: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
   found
 }
 
-/// The recorded target dirs that are still there, sorted. Changes nothing.
+/// The recorded target dirs that are still there, sorted. One recorded inside another is
+/// part of it and is left out. Changes nothing.
 pub fn listed(state_dir: &Path) -> Vec<PathBuf> {
-  let mut found: Vec<PathBuf> = records(state_dir).into_iter().filter(|r| r.2).map(|r| r.1).collect();
-  found.sort();
-  found
+  walk::outermost(records(state_dir).into_iter().filter(|r| r.2).map(|r| r.1).collect())
 }
 
-/// [`listed`], after removing every record whose path holds neither Cargo's tag nor a
-/// profile dir: the directory was deleted or moved. A build in its new place records it
-/// again.
+/// [`listed`], after removing every other record. Its path holds neither Cargo's tag nor a
+/// profile dir, so the directory was deleted or moved and a build in its new place records
+/// it again. Or it sits inside a recorded target dir, as a triple's directory does.
 pub fn known(state_dir: &Path) -> Vec<PathBuf> {
-  for (record, _, _) in records(state_dir).into_iter().filter(|r| !r.2) {
-    let _ = std::fs::remove_file(record);
+  let listed = listed(state_dir);
+  for (record, target, _) in records(state_dir) {
+    if !listed.contains(&target) {
+      let _ = std::fs::remove_file(record);
+    }
   }
-  listed(state_dir)
+  listed
 }
 
 #[cfg(test)]
@@ -191,6 +193,21 @@ mod tests {
       assert_eq!(target_dir(&target.join("aarch64-apple-darwin/debug/build/pkg-0123456789abcdef"), triple), Some(target.clone()), "{name}");
       assert_eq!(target_dir(&target.join("debug/deps"), None), Some(target), "{name}");
     }
+  }
+
+  #[test]
+  fn a_record_of_a_directory_inside_a_recorded_target_dir_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let outer = target(&root, "p/target");
+    let triple = target(&root, "p/target/aarch64-apple-darwin");
+    record(&state, &triple);
+    record(&state, &outer);
+    assert_eq!(listed(&state), vec![outer.clone()]);
+    assert_eq!(std::fs::read_dir(state.join(DIR)).unwrap().count(), 2, "listing drops no record");
+    assert_eq!(known(&state), vec![outer]);
+    assert_eq!(std::fs::read_dir(state.join(DIR)).unwrap().count(), 1);
   }
 
   #[test]

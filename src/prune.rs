@@ -28,8 +28,9 @@ pub struct PruneReport {
   pub removed_units: usize,
   pub removed_bytes: u64,
   pub kept_units: usize,
-  /// Units no compile within `older_than` needed, each with its records in `.fingerprint/`,
-  /// its files in `deps/` and `examples/` and its directory in `build/`.
+  /// Units a later compile replaced that no compile within `older_than` needed, each with
+  /// its records in `.fingerprint/`, its files in `deps/` and `examples/` and its directory
+  /// in `build/`.
   pub removed_artifact_units: usize,
   pub removed_artifact_bytes: u64,
   /// Object files beside the build's outputs that no debug map names.
@@ -41,8 +42,8 @@ pub struct PruneReport {
   pub removed_shadow_bytes: u64,
   /// Target dirs left alone because a build held Cargo's lock on them.
   pub busy_targets: usize,
-  /// Target dirs whose units were left alone because their last build stopped halfway, so
-  /// what its units need is not known.
+  /// Target dirs whose units were left alone because their last build stopped halfway and
+  /// left a dependency that no unit can be found for, so what its units need is not known.
   pub unsettled_targets: usize,
   pub errors: Vec<ScanError>,
 }
@@ -128,8 +129,9 @@ fn remove(path: &Path, dry_run: bool, freed: &mut Freed) -> io::Result<u64> {
 /// The unit hashes to remove from each profile dir.
 type Stale = BTreeMap<PathBuf, BTreeSet<String>>;
 
-/// Removes the units of a target dir that no compile since `since` needed: the ones compiled
-/// before it that nothing compiled after it depends on. Returns what it judged stale.
+/// Removes the units of a target dir that a later compile replaced and no compile since
+/// `since` needed. A unit nothing replaced stays however old it is: Cargo would only build
+/// it again. Returns what it judged stale.
 fn prune_units(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_run: bool, freed: &mut Freed, report: &mut PruneReport) -> Stale {
   let mut stale = Stale::new();
   let units = match Units::read(profiles) {
@@ -143,9 +145,11 @@ fn prune_units(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_run: 
     report.unsettled_targets += 1;
     return stale;
   };
+  let replaced = units.replaced();
   for (index, unit) in units.all().iter().enumerate() {
     let profile = unit.dir.parent().and_then(Path::parent);
-    if let (false, Some(hash), Some(profile)) = (needed.contains(&index), unit.hash(), profile) {
+    let no_longer_needed = replaced.contains(&index) && !needed.contains(&index);
+    if let (true, Some(hash), Some(profile)) = (no_longer_needed, unit.hash(), profile) {
       stale.entry(profile.to_path_buf()).or_default().insert(hash.to_string());
     }
   }
@@ -250,8 +254,8 @@ fn prune_artifacts(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_r
 ///
 /// - the incremental compilation state of every crate not rebuilt in that time, which Cargo
 ///   recreates on the next build of that crate
-/// - every unit no compile in that time needed, going by Cargo's own records of what each
-///   unit depends on, which Cargo rebuilds if it is asked for again
+/// - every unit a later compile replaced that no compile in that time needed, going by
+///   Cargo's own records of what each unit depends on
 /// - every object file no debug map names
 /// - what the cache's shadow dir holds for no use
 ///
