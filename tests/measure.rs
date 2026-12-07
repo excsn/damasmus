@@ -159,3 +159,49 @@ async fn cargo_homes_registry_and_git_caches_are_not_target_dirs() {
   assert_eq!(found, vec![cross, target]);
   assert!(m.hashes.is_empty(), "nothing inside Cargo home is hashed for sharing");
 }
+
+#[tokio::test]
+async fn a_target_dir_without_cargos_tag_is_found_by_its_layout() {
+  let root = tempfile::tempdir().unwrap();
+  let plain = root.path().join("plain/target");
+  write(&plain.join("debug/.fingerprint/a-1111111111111111/lib-a"), b"0123456789abcdef");
+  write(&plain.join("debug/deps/liba-1111111111111111.rlib"), b"a");
+  write(&plain.join("release/.fingerprint/a-2222222222222222/lib-a"), b"0123456789abcdef");
+  let cross = root.path().join("cross/build-output");
+  write(&cross.join("aarch64-apple-darwin/debug/.fingerprint/b-3333333333333333/lib-b"), b"0123456789abcdef");
+  write(&cross.join("aarch64-apple-darwin/debug/deps/libb-3333333333333333.rlib"), b"bb");
+  write(&cross.join("debug/.fingerprint/m-4444444444444444/lib-m"), b"0123456789abcdef");
+  write(&root.path().join("not_cargo/out/debug/deps/libc-5555555555555555.rlib"), b"ccc");
+
+  let m = measure(&[root.path().to_path_buf()], 2).await.unwrap();
+  let found: Vec<_> = m.targets.iter().map(|t| t.path.clone()).collect();
+  assert_eq!(found, vec![cross.clone(), plain.clone()]);
+
+  let inside = measure(&[plain.join("debug")], 2).await.unwrap();
+  assert!(inside.targets.is_empty(), "a profile dir given by itself names no target dir above what was asked for");
+
+  let given = measure(std::slice::from_ref(&plain), 2).await.unwrap();
+  assert_eq!(given.targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![plain]);
+}
+
+#[tokio::test]
+async fn a_triples_directory_is_part_of_its_target_dir_however_it_is_reached() {
+  let root = tempfile::tempdir().unwrap();
+  let tagged = root.path().join("tagged/target");
+  let untagged = root.path().join("untagged/target");
+  for target in [&tagged, &untagged] {
+    write(&target.join("debug/.fingerprint/m-4444444444444444/lib-m"), b"0123456789abcdef");
+    write(&target.join("aarch64-apple-darwin/CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+    write(&target.join("aarch64-apple-darwin/debug/.fingerprint/b-3333333333333333/lib-b"), b"0123456789abcdef");
+  }
+  write(&tagged.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  let found = |m: &damasmus::measure::Measurement| m.targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+
+  let under_a_root = measure(&[root.path().to_path_buf()], 2).await.unwrap();
+  assert_eq!(found(&under_a_root), vec![tagged.clone(), untagged.clone()]);
+
+  let named_twice = measure(&[tagged.join("aarch64-apple-darwin"), tagged.clone(), untagged.join("aarch64-apple-darwin"), untagged.clone()], 2)
+    .await
+    .unwrap();
+  assert_eq!(found(&named_twice), vec![tagged, untagged]);
+}

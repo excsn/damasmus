@@ -880,3 +880,37 @@ fn every_target_dir_a_build_runs_in_is_recorded_once() {
   recorded.sort();
   assert_eq!(recorded, vec![f.root.join("p1/target"), f.root.join("p2/target")]);
 }
+
+#[test]
+fn a_target_dir_that_existed_before_cargo_ran_is_recorded() {
+  let f = fixture();
+  fs::create_dir_all(f.root.join("p1/target")).unwrap();
+  ok(cargo(&f, "p1", &["build"]));
+  assert!(!f.root.join("p1/target/CACHEDIR.TAG").exists(), "Cargo tags only a target dir it creates");
+  let recorded: Vec<PathBuf> = fs::read_dir(f.state.join("targets"))
+    .map(|records| records.map(|record| PathBuf::from(fs::read_to_string(record.unwrap().path()).unwrap())).collect())
+    .unwrap_or_default();
+  assert_eq!(recorded, vec![f.root.join("p1/target")]);
+}
+
+/// The host's target triple, as `rustc -vV` names it.
+fn host_triple() -> String {
+  let out = Command::new("rustc").arg("-vV").output().unwrap();
+  String::from_utf8_lossy(&out.stdout)
+    .lines()
+    .find_map(|line| line.strip_prefix("host: "))
+    .expect("rustc names its host")
+    .to_string()
+}
+
+#[test]
+fn a_build_for_a_named_target_records_the_target_dir_and_not_the_triples_directory() {
+  let f = fixture();
+  ok(cargo(&f, "p1", &["build", "--target", &host_triple()]));
+  assert!(f.root.join("p1/target").join(host_triple()).join("CACHEDIR.TAG").exists(), "Cargo tags the triple's directory as well");
+  let recorded: Vec<PathBuf> = fs::read_dir(f.state.join("targets"))
+    .unwrap()
+    .map(|record| PathBuf::from(fs::read_to_string(record.unwrap().path()).unwrap()))
+    .collect();
+  assert_eq!(recorded, vec![f.root.join("p1/target")]);
+}

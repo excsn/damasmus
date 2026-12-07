@@ -29,7 +29,7 @@ fn is_profile_dir(dir: &Path) -> bool {
 
 /// Whether `dir` holds a profile dir, directly (`debug/`) or under a target triple
 /// (`aarch64-apple-darwin/release/`).
-fn holds_profile_dir(dir: &Path) -> bool {
+pub fn holds_profile_dir(dir: &Path) -> bool {
   subdirs(dir).any(|child| is_profile_dir(&child) || subdirs(&child).any(|inner| is_profile_dir(&inner)))
 }
 
@@ -63,12 +63,19 @@ fn is_cargo_tagged(dir: &Path) -> bool {
   head.starts_with(CACHEDIR_SIGNATURE) && head.windows(CARGO_MARK.len()).any(|w| w == CARGO_MARK)
 }
 
-/// Every Cargo target dir under `root`: a directory that carries Cargo's tag and holds a
-/// profile dir. The tag alone does not say so, since Cargo writes the same one into its
-/// home's `registry` and `git`. Does not follow symlinks, skips `.git` and does not look
-/// inside a directory Cargo tagged, whether it is a target dir or not.
+/// Every Cargo target dir under `root`, `root` itself included. A target dir is told one of
+/// two ways:
+///
+/// - It carries Cargo's tag and holds a profile dir. The tag alone does not say so, since
+///   Cargo writes the same one into its home's `registry` and `git`.
+/// - It holds a profile dir with Cargo's `.fingerprint`. Cargo tags only a target dir it
+///   creates, so one whose directory was there first has no tag.
+///
+/// Does not follow symlinks, skips `.git` and does not look inside a directory Cargo tagged
+/// or inside a profile dir.
 pub fn find_target_dirs(root: &Path) -> (Vec<PathBuf>, Vec<ScanError>) {
   let mut found = Vec::new();
+  let mut by_layout: Vec<PathBuf> = Vec::new();
   let mut errors = Vec::new();
   let mut stack = vec![root.to_path_buf()];
 
@@ -86,14 +93,42 @@ pub fn find_target_dirs(root: &Path) -> (Vec<PathBuf>, Vec<ScanError>) {
         continue;
       }
     };
+    let mut inside = Vec::new();
+    let mut is_profile_dir = false;
     for entry in entries.flatten() {
-      let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-      if is_dir && entry.file_name() != ".git" {
-        stack.push(entry.path());
+      if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        continue;
+      }
+      let name = entry.file_name();
+      is_profile_dir |= name == ".fingerprint";
+      if name != ".git" {
+        inside.push(entry.path());
       }
     }
+    if !is_profile_dir {
+      stack.extend(inside);
+    } else if let Some(target) = dir.parent().filter(|target| target.starts_with(root)) {
+      by_layout.push(target.to_path_buf());
+    }
   }
-  (found, errors)
+
+  // A profile dir under a target triple names the triple's directory, which Cargo also
+  // tags. Both sit inside the target dir a host profile dir names.
+  found.extend(by_layout);
+  (outermost(found), errors)
+}
+
+/// The paths that sit inside none of the others, sorted.
+pub fn outermost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+  // Paths order by component, so everything inside a directory follows it directly.
+  paths.sort();
+  let mut kept: Vec<PathBuf> = Vec::new();
+  for path in paths {
+    if !kept.last().is_some_and(|outer| path.starts_with(outer)) {
+      kept.push(path);
+    }
+  }
+  kept
 }
 
 /// Every regular file under a target dir, with the category its path puts it in.

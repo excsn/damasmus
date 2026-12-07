@@ -3,6 +3,8 @@
 //!
 //! One file per target dir in `<state>/targets/`, named by a hash of the path and holding it.
 
+use crate::walk;
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
@@ -17,6 +19,37 @@ const TAG: &str = "CACHEDIR.TAG";
 pub fn of_out_dir(out_dir: &Path) -> Option<PathBuf> {
   let target = out_dir.ancestors().skip(1).take(4).find(|dir| dir.join(TAG).is_file())?;
   std::path::absolute(target).ok()
+}
+
+/// The profile dir one of Cargo's out-dirs sits in: `deps/` and `examples/` are directly
+/// inside it and a build script's out-dir is `build/<unit>`.
+fn profile_of(out_dir: &Path) -> Option<&Path> {
+  let parent = out_dir.parent()?;
+  match out_dir.file_name()?.to_str()? {
+    "deps" | "examples" => Some(parent),
+    _ if parent.file_name()? == "build" => parent.parent(),
+    _ => None,
+  }
+}
+
+/// The target dir an `--out-dir` sits in, for a compile whose `--target` is `triple`.
+///
+/// It is read from Cargo's layout: the out-dir sits in a profile dir, and the profile dir
+/// sits in the target dir or, when the compile names a target, in the directory named after
+/// it inside the target dir. The tag does not settle it. Cargo tags the triple's directory
+/// too, and it tags neither when the target dir was there before it. The result counts when
+/// it carries the tag or the profile dir holds Cargo's `.fingerprint`. An out-dir of another
+/// shape falls back to [`of_out_dir`].
+pub fn target_dir(out_dir: &Path, triple: Option<&str>) -> Option<PathBuf> {
+  let Some(profile) = profile_of(out_dir) else { return of_out_dir(out_dir) };
+  let above = profile.parent()?;
+  let triple_dir = triple.and_then(|triple| Path::new(triple).file_stem());
+  let target = if triple_dir.is_some() && above.file_name() == triple_dir { above.parent()? } else { above };
+  if target.join(TAG).is_file() || profile.join(".fingerprint").is_dir() {
+    std::path::absolute(target).ok()
+  } else {
+    None
+  }
 }
 
 /// Records that a build ran in `target`. A target dir already recorded costs one failed
@@ -44,7 +77,7 @@ fn records(state_dir: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
       continue;
     }
     let target = PathBuf::from(OsString::from_vec(path));
-    let still_there = target.join(TAG).is_file();
+    let still_there = target.join(TAG).is_file() || walk::holds_profile_dir(&target);
     found.push((record.path(), target, still_there));
   }
   found
@@ -57,8 +90,9 @@ pub fn listed(state_dir: &Path) -> Vec<PathBuf> {
   found
 }
 
-/// [`listed`], after removing every record whose path is gone or no longer holds Cargo's
-/// tag: the directory was deleted or moved. A build in its new place records it again.
+/// [`listed`], after removing every record whose path holds neither Cargo's tag nor a
+/// profile dir: the directory was deleted or moved. A build in its new place records it
+/// again.
 pub fn known(state_dir: &Path) -> Vec<PathBuf> {
   for (record, _, _) in records(state_dir).into_iter().filter(|r| !r.2) {
     let _ = std::fs::remove_file(record);
@@ -109,6 +143,69 @@ mod tests {
 
     record(&state, &root.join("moved/target"));
     assert_eq!(known(&state), vec![root.join("moved/target")]);
+  }
+
+  /// A target dir as Cargo lays one out when the directory was there before it: no tag.
+  fn untagged_target(root: &Path, name: &str, profiles: &[&str]) -> PathBuf {
+    let target = root.join(name);
+    for profile in profiles {
+      std::fs::create_dir_all(target.join(profile).join(".fingerprint")).unwrap();
+      std::fs::create_dir_all(target.join(profile).join("deps")).unwrap();
+    }
+    target
+  }
+
+  #[test]
+  fn a_target_dir_without_the_tag_is_found_from_cargos_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let target = untagged_target(&root, "p/target", &["debug", "aarch64-apple-darwin/release"]);
+    assert_eq!(target_dir(&target.join("debug/deps"), None), Some(target.clone()));
+    assert_eq!(target_dir(&target.join("debug/examples"), None), Some(target.clone()));
+    assert_eq!(target_dir(&target.join("debug/build/pkg-0123456789abcdef"), None), Some(target.clone()));
+    let triple = Some("aarch64-apple-darwin");
+    assert_eq!(target_dir(&target.join("aarch64-apple-darwin/release/deps"), triple), Some(target.clone()));
+    assert_eq!(target_dir(&target.join("aarch64-apple-darwin/release/build/pkg-0123456789abcdef"), triple), Some(target.clone()));
+
+    let named_like_a_triple = untagged_target(&root, "builds/aarch64-apple-darwin", &["debug"]);
+    assert_eq!(target_dir(&named_like_a_triple.join("debug/deps"), None), Some(named_like_a_triple), "a host build passes no --target");
+
+    std::fs::create_dir_all(root.join("other/out/deps")).unwrap();
+    assert_eq!(target_dir(&root.join("other/out/deps"), None), None, "no profile dir of Cargo's");
+    assert_eq!(target_dir(&root.join("other/out"), None), None);
+  }
+
+  #[test]
+  fn the_target_dir_is_the_one_above_a_triples_directory_cargo_tagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let triple = Some("aarch64-apple-darwin");
+    for made_by_cargo in [true, false] {
+      let name = if made_by_cargo { "tagged/target" } else { "untagged/target" };
+      let target = untagged_target(&root, name, &["debug", "aarch64-apple-darwin/debug"]);
+      std::fs::write(target.join("aarch64-apple-darwin").join(TAG), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+      if made_by_cargo {
+        std::fs::write(target.join(TAG), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+      }
+      assert_eq!(target_dir(&target.join("aarch64-apple-darwin/debug/deps"), triple), Some(target.clone()), "{name}");
+      assert_eq!(target_dir(&target.join("aarch64-apple-darwin/debug/build/pkg-0123456789abcdef"), triple), Some(target.clone()), "{name}");
+      assert_eq!(target_dir(&target.join("debug/deps"), None), Some(target), "{name}");
+    }
+  }
+
+  #[test]
+  fn an_untagged_target_dir_is_known_while_it_holds_a_profile_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let target = untagged_target(&root, "p/target", &["debug"]);
+    record(&state, &target);
+    assert_eq!(listed(&state), vec![target.clone()]);
+    assert_eq!(known(&state), vec![target.clone()]);
+
+    std::fs::remove_dir_all(target.join("debug")).unwrap();
+    assert_eq!(known(&state), Vec::<PathBuf>::new());
+    assert_eq!(std::fs::read_dir(state.join(DIR)).unwrap().count(), 0);
   }
 
   #[test]

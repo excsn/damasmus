@@ -69,8 +69,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Err(_) => return exec(rustc, rustc_args),
   };
   let inv = Invocation::parse(rustc_args);
-  if let Some(target) = inv.out_dir.as_deref().and_then(crate::targets::of_out_dir) {
-    crate::targets::record(&ctx.state_dir, &target);
+  if let Some(out_dir) = inv.out_dir.as_deref() {
+    let triple = super::args::split(rustc_args)
+      .into_iter()
+      .find(|arg| arg.flag.as_deref() == Some("--target"))
+      .map(|arg| arg.value.to_string_lossy().into_owned());
+    if let Some(target) = crate::targets::target_dir(out_dir, triple.as_deref()) {
+      crate::targets::record(&ctx.state_dir, &target);
+    }
   }
   let crate_name = inv.crate_name.clone().unwrap_or_else(|| "-".to_string());
   if let Some(reason) = inv.uncacheable() {

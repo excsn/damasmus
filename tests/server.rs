@@ -306,6 +306,29 @@ mod pruning {
   }
 
   #[tokio::test(flavor = "multi_thread")]
+  async fn the_server_prunes_a_recorded_target_dir_that_has_no_tag() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let target = root.join("made-before-cargo/target");
+    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+    let object = target.join("debug/deps/x-0123456789abcdef.1cgu.1old.rcgu.o");
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::write(&object, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+    fs::create_dir_all(state.join("targets")).unwrap();
+    fs::write(state.join("targets/built-in"), target.as_os_str().as_bytes()).unwrap();
+
+    let mut without_roots = options(&root, Duration::from_millis(100));
+    without_roots.prune.as_mut().unwrap().roots.clear();
+    let server = tokio::spawn(serve(without_roots));
+    assert!(gone_within(&object, Duration::from_secs(15)).await, "no prune reached the untagged target dir");
+    assert!(state.join("targets/built-in").exists(), "its record was dropped though it is still a target dir");
+    ask(state.clone(), Request::Stop).await;
+    server.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
   async fn a_server_with_no_target_dir_to_prune_counts_no_prune() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

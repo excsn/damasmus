@@ -213,8 +213,7 @@ async fn list(pool: &mut Pool<Job, Done>, roots: &[PathBuf]) -> Measurement {
       m.errors.extend(errors);
     }
   }
-  target_paths.sort();
-  target_paths.dedup();
+  let target_paths = walk::outermost(target_paths);
 
   for done in pool.run_all(target_paths.into_iter().map(Job::List).collect()).await {
     if let Done::Listed(path, files, errors) = done {

@@ -258,6 +258,62 @@ mod with_cargo {
       assert!(report.removed_objects > 0, "{report:?}");
     }
   }
+
+  /// The whole path a target dir takes when Cargo did not create it, so it has no tag: the
+  /// wrapper records it, a prune with no directories finds it by that record and the build
+  /// is fresh afterwards.
+  #[test]
+  fn a_target_dir_made_before_cargo_is_recorded_pruned_and_still_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    text(&root.join("shared/Cargo.toml"), "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    text(&root.join("shared/src/lib.rs"), "pub fn word() -> &'static str { \"one\" }\n");
+    text(
+      &root.join("app/Cargo.toml"),
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+    );
+    text(&root.join("app/src/main.rs"), "fn main() { println!(\"{}\", shared::word()); }\n");
+    fs::create_dir_all(root.join("app/target")).unwrap();
+    build(&root);
+    for word in ["two", "three"] {
+      text(&root.join("shared/src/lib.rs"), &format!("pub fn word() -> &'static str {{ \"{word}\" }}\n"));
+      text(&root.join("app/src/main.rs"), &format!("fn main() {{ println!(\"{{}} {word}\", shared::word()); }}\n"));
+      build(&root);
+    }
+    assert!(!root.join("app/target/CACHEDIR.TAG").exists(), "Cargo tags only a target dir it creates");
+    let deps = root.join("app/target/debug/deps");
+    let objects_before = in_deps(&deps, |name| name.ends_with(".rcgu.o")).len();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let pruned = Command::new(DAMASMUS)
+      .arg("prune")
+      .current_dir(elsewhere.path())
+      .env("DAMASMUS_CONFIG", root.join("no-config.yaml"))
+      .env("DAMASMUS_STATE_DIR", root.join("state"))
+      .env("DAMASMUS_STORE", root.join("store"))
+      .output()
+      .unwrap();
+    let said = String::from_utf8_lossy(&pruned.stderr).into_owned();
+    assert!(pruned.status.success(), "{said}");
+    assert!(!said.contains("working on the current directory"), "the record names the target dir: {said}");
+    let report = String::from_utf8_lossy(&pruned.stdout).into_owned();
+    assert!(report.contains("Errors: 0"), "{report}");
+
+    let again = build(&root);
+    assert!(!again.contains("Compiling") && !again.contains("Running `"), "everything Cargo needs is still there:\n{again}");
+    let ran = Command::new(root.join("app/target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "three three");
+
+    if cfg!(target_os = "macos") {
+      let exe = in_deps(&deps, |name| name.starts_with("app-") && !name.contains('.')).pop().unwrap();
+      let named = damasmus::debugmap::object_names(&exe).unwrap().unwrap();
+      assert!(!named.is_empty());
+      assert!(named.iter().all(|object| deps.join(object).is_file()), "an object the binary's debug map names is gone");
+      let objects_after = in_deps(&deps, |name| name.ends_with(".rcgu.o")).len();
+      assert_eq!(objects_after, named.len(), "{objects_before} object files before, only the named ones after:\n{report}");
+      assert!(objects_before > objects_after, "{report}");
+    }
+  }
 }
 
 #[tokio::test]
@@ -335,6 +391,27 @@ mod from_the_command_line {
     let done = damasmus(&state, &["prune"]);
     assert!(done.status.success(), "{}", text(&done.stderr));
     assert!(!object.exists());
+  }
+
+  #[test]
+  fn prune_reaches_a_recorded_target_dir_that_has_no_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let target = root.join("p/target");
+    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+    let object = target.join("debug/deps/x-0123456789abcdef.1cgu.1old.rcgu.o");
+    write(&object, &[0xcf, 0xfa, 0xed, 0xfe]);
+    write(&state.join("targets/built-in"), target.as_os_str().as_bytes());
+
+    let planned = damasmus(&state, &["prune", "--dry-run"]);
+    assert!(planned.status.success(), "{}", text(&planned.stderr));
+    assert!(text(&planned.stdout).contains("Would remove 1 object files"), "{}", text(&planned.stdout));
+
+    let done = damasmus(&state, &["prune"]);
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert!(!object.exists());
+    assert!(state.join("targets/built-in").exists(), "it is still a target dir");
   }
 
   #[test]
