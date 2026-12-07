@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "damasmus"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "c5store",

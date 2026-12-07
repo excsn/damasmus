@@ -1,6 +1,6 @@
 [package]
 name = "damasmus"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 description = "A rustc cache shared by every project and checkout on the machine, plus a Cargo target dir deduplicator that replaces identical build artifacts with copy-on-write clones."
 rust-version = "1.95"
