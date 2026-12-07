@@ -83,12 +83,13 @@ impl Memo {
     if bytes.len() < 24 || &bytes[..8] != MAGIC {
       return Err(invalid("bad header"));
     }
-    let fst_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-    let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
-    let fst_end = 24 + fst_len;
-    if bytes.len() != fst_end + count * RECORD {
+    let header = |at: usize| usize::try_from(u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())).ok();
+    let fst_end = header(8).and_then(|fst_len| fst_len.checked_add(24));
+    let records_len = header(16).and_then(|count| count.checked_mul(RECORD));
+    let expected = fst_end.zip(records_len).and_then(|(fst_end, records_len)| fst_end.checked_add(records_len));
+    let Some(fst_end) = fst_end.filter(|_| expected == Some(bytes.len())) else {
       return Err(invalid("length does not match the header"));
-    }
+    };
     let map = IncrementalFstMap::from_data(Some(bytes[24..fst_end].to_vec()), Some(manual_rebuilds())).map_err(to_io)?;
     Ok(Self {
       map,
@@ -97,9 +98,9 @@ impl Memo {
   }
 
   pub fn get(&self, path: &Path) -> Option<MemoRecord> {
-    let index = self.map.get(path.as_os_str().as_bytes()).ok()?? as usize;
-    let at = index * RECORD;
-    self.records.get(at..at + RECORD).map(MemoRecord::decode)
+    let index = usize::try_from(self.map.get(path.as_os_str().as_bytes()).ok()??).ok()?;
+    let at = index.checked_mul(RECORD)?;
+    self.records.get(at..at.checked_add(RECORD)?).map(MemoRecord::decode)
   }
 
   /// Writes `entries` as the new memo, replacing the old one.
@@ -175,5 +176,17 @@ mod tests {
 
     std::fs::write(dir.path().join(FILE), b"DMSMEMO1short").unwrap();
     assert!(Memo::load(dir.path()).is_err());
+  }
+
+  #[test]
+  fn a_header_whose_lengths_cannot_be_true_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for (fst_len, count) in [(u64::MAX, 1u64), (0, u64::MAX), (u64::MAX - 23, 0), (8, u64::MAX / 64 + 1)] {
+      let mut bytes = MAGIC.to_vec();
+      bytes.extend_from_slice(&fst_len.to_le_bytes());
+      bytes.extend_from_slice(&count.to_le_bytes());
+      std::fs::write(dir.path().join(FILE), &bytes).unwrap();
+      assert!(Memo::load(dir.path()).is_err(), "fst length {fst_len}, {count} records");
+    }
   }
 }

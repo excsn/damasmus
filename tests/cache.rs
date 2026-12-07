@@ -855,3 +855,14 @@ fn gc_leaves_recently_used_entries_uncompressed() {
   assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
   assert_eq!(stored_files(&f, ".zst"), 0, "an entry used within a day stays a plain file");
 }
+
+#[test]
+fn a_variable_holding_a_newline_and_a_backslash_hits_in_a_second_target_dir() {
+  let f = fixture();
+  write(&f.root.join("shared/src/lib.rs"), "pub fn greeting() -> &'static str { env!(\"GREETING\") }\n");
+  let env = [("GREETING", "two\nlines \\ and a backslash")];
+  ok(cargo_env(&f, "p1", &["build"], false, &env));
+  ok(cargo_env(&f, "p2", &["build"], false, &env));
+  let (hits, misses, _) = stats(&f);
+  assert_eq!((hits, misses), (1, 1), "the value rustc recorded and the value in the environment are one value");
+}

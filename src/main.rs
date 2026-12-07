@@ -355,6 +355,10 @@ async fn run(cli: Cli) -> Result<(), String> {
           let report = store.gc(budget, compress_after).map_err(|e| e.to_string())?;
           println!("Compressed {} files, saving {}", report.compressed_files, human(report.compressed_saved));
           println!("Removed {} entries, {}", report.removed_entries, human(report.removed_bytes));
+          println!(
+            "Removed {} manifests, {} lock files and {} interrupted writes",
+            report.removed_manifests, report.removed_locks, report.removed_temps
+          );
         }
       }
     }

@@ -65,14 +65,23 @@ pub fn launch_agent(exe: &Path, log: &Path, env: &[(String, String)]) -> String 
   )
 }
 
+/// Text for a double-quoted value in a systemd unit, where a backslash escapes, a quote ends
+/// the value and `%` starts a specifier.
+fn escape_systemd(text: &str) -> String {
+  text.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")
+}
+
 /// The `systemd --user` unit that runs `exe server --idle-secs 0`.
 pub fn systemd_unit(exe: &Path, log: &Path, env: &[(String, String)]) -> String {
-  let rows: String = env.iter().map(|(k, v)| format!("Environment=\"{k}={v}\"\n")).collect();
+  let rows: String = env
+    .iter()
+    .map(|(k, v)| format!("Environment=\"{}\"\n", escape_systemd(&format!("{k}={v}"))))
+    .collect();
+  // A command line also expands `$NAME`.
+  let exe = escape_systemd(&exe.to_string_lossy()).replace('$', "$$");
+  let log = log.to_string_lossy().replace('%', "%%");
   format!(
-    "[Unit]\nDescription=damasmus rustc cache server\n\n[Service]\nType=simple\nExecStart=\"{}\" server --idle-secs 0\n{rows}Restart=always\nRestartSec=1\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
-    exe.display(),
-    log.display(),
-    log.display()
+    "[Unit]\nDescription=damasmus rustc cache server\n\n[Service]\nType=simple\nExecStart=\"{exe}\" server --idle-secs 0\n{rows}Restart=always\nRestartSec=1\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n"
   )
 }
 
@@ -257,5 +266,15 @@ mod tests {
     let unit = systemd_unit(Path::new("/u/bin/damasmus"), Path::new("/u/log"), &[]);
     assert!(unit.contains("ExecStart=\"/u/bin/damasmus\" server --idle-secs 0\n"));
     assert!(unit.contains("Restart=always"));
+  }
+
+  #[test]
+  fn the_systemd_unit_escapes_what_systemd_would_expand_or_unquote() {
+    let env = vec![("DAMASMUS_STORE".to_string(), r#"/s "q" \ 100%"#.to_string())];
+    let unit = systemd_unit(Path::new("/u/my $bin/100%/damasmus"), Path::new("/u/log 100%"), &env);
+    assert!(unit.contains("ExecStart=\"/u/my $$bin/100%%/damasmus\" server --idle-secs 0\n"), "{unit}");
+    assert!(unit.contains("Environment=\"DAMASMUS_STORE=/s \\\"q\\\" \\\\ 100%%\"\n"), "{unit}");
+    assert!(unit.contains("StandardOutput=append:/u/log 100%%\n"), "{unit}");
+    assert!(unit.contains("StandardError=append:/u/log 100%%\n"), "{unit}");
   }
 }

@@ -84,14 +84,38 @@ fn tokens(rest: &str) -> Vec<String> {
   out
 }
 
+/// Undoes the escaping rustc gives an `env-dep` name or value, which keeps each on one line:
+/// `\n`, `\r` and `\\`.
+fn unescape_env(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut chars = text.chars();
+  while let Some(c) = chars.next() {
+    if c != '\\' {
+      out.push(c);
+      continue;
+    }
+    match chars.next() {
+      Some('n') => out.push('\n'),
+      Some('r') => out.push('\r'),
+      Some('\\') => out.push('\\'),
+      Some(other) => {
+        out.push('\\');
+        out.push(other);
+      }
+      None => out.push('\\'),
+    }
+  }
+  out
+}
+
 pub fn parse_dep_info(text: &str) -> DepInfo {
   let mut info = DepInfo::default();
   let mut targets = Vec::new();
   for line in text.lines() {
     if let Some(env) = line.strip_prefix("# env-dep:") {
       match env.split_once('=') {
-        Some((name, value)) => info.env.insert(name.to_string(), Some(value.to_string())),
-        None => info.env.insert(env.to_string(), None),
+        Some((name, value)) => info.env.insert(unescape_env(name), Some(unescape_env(value))),
+        None => info.env.insert(unescape_env(env), None),
       };
     } else if line.starts_with('#') || line.trim().is_empty() {
       continue;
@@ -157,7 +181,20 @@ fn which(program: &Path) -> Option<PathBuf> {
   })
 }
 
+/// A file as its path, size and mtime.
+fn file_identity(path: &Path) -> String {
+  let meta = std::fs::metadata(path).ok();
+  format!(
+    "{}\0{:?}\0{:?}",
+    path.display(),
+    meta.as_ref().map(|m| m.len()),
+    meta.and_then(|m| m.modified().ok())
+  )
+}
+
 /// The linker rustc will run, by `-C linker` or `cc`, as its resolved path, size and mtime.
+/// On macOS a linker in `/usr/bin` is a shim that stays the same file while the tools it
+/// runs change, so those tools are part of the identity.
 fn linker_identity(raw: &[OsString]) -> Vec<u8> {
   let linker = split(raw)
     .into_iter()
@@ -165,14 +202,45 @@ fn linker_identity(raw: &[OsString]) -> Vec<u8> {
     .find_map(|a| a.value.to_string_lossy().strip_prefix("linker=").map(PathBuf::from))
     .unwrap_or_else(|| PathBuf::from("cc"));
   let resolved = which(&linker).unwrap_or(linker);
-  let meta = std::fs::metadata(&resolved).ok();
-  format!(
-    "{}\0{:?}\0{:?}",
-    resolved.display(),
-    meta.as_ref().map(|m| m.len()),
-    meta.and_then(|m| m.modified().ok())
-  )
-  .into_bytes()
+  let mut identity = file_identity(&resolved);
+  if cfg!(target_os = "macos") && resolved.starts_with("/usr/bin") {
+    identity.push('\0');
+    identity.push_str(&developer_tools_identity(&developer_dir()));
+  }
+  identity.into_bytes()
+}
+
+/// The developer directory the `/usr/bin` shims run their tools from: `DEVELOPER_DIR`, else
+/// the one `xcode-select` chose, else Xcode, else the command line tools.
+fn developer_dir() -> PathBuf {
+  if let Some(dir) = std::env::var_os("DEVELOPER_DIR").filter(|dir| !dir.is_empty()) {
+    return PathBuf::from(dir);
+  }
+  if let Ok(selected) = std::fs::read_link("/var/db/xcode_select_link") {
+    return selected;
+  }
+  let xcode = PathBuf::from("/Applications/Xcode.app/Contents/Developer");
+  if xcode.is_dir() { xcode } else { PathBuf::from("/Library/Developer/CommandLineTools") }
+}
+
+/// The C driver and the linker under a developer directory and the macOS SDK they link
+/// against, each as a path, size and mtime. Xcode and the command line tools keep them in
+/// different places, so every place is looked at and one that is absent says so.
+fn developer_tools_identity(developer_dir: &Path) -> String {
+  const TOOLS: [&str; 4] = [
+    "usr/bin/clang",
+    "usr/bin/ld",
+    "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+    "Toolchains/XcodeDefault.xctoolchain/usr/bin/ld",
+  ];
+  const SDKS: [&str; 2] = ["SDKs/MacOSX.sdk", "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"];
+  let mut parts: Vec<String> = TOOLS.iter().map(|tool| file_identity(&developer_dir.join(tool))).collect();
+  for sdk in SDKS {
+    let sdk = developer_dir.join(sdk);
+    let sdk = sdk.canonicalize().unwrap_or(sdk);
+    parts.push(file_identity(&sdk.join("SDKSettings.json")));
+  }
+  parts.join("\0")
 }
 
 /// Inputs the user declares that rustc does not record: environment variables and paths.
@@ -183,7 +251,7 @@ pub struct Declared {
 }
 
 impl Declared {
-  /// `cache.key_env` and `cache.key_paths` from the config, plus the comma-separated
+  /// `cache.keyEnv` and `cache.keyPaths` from the config, plus the comma-separated
   /// `DAMASMUS_KEY_ENV` and the `PATH`-style `DAMASMUS_KEY_PATHS`.
   pub fn from_config(cache: &crate::config::CacheConfig) -> Self {
     let mut env = cache.key_env.clone();
@@ -460,6 +528,38 @@ mod tests {
     );
     assert_eq!(info.env.get("CARGO_PKG_NAME"), Some(&Some("foo".to_string())));
     assert_eq!(info.env.get("OUT_DIR"), Some(&None));
+  }
+
+  #[test]
+  fn an_env_dep_value_reads_back_as_the_variable_held_it() {
+    let info = parse_dep_info("# env-dep:DESCRIPTION=line one\\nline two\\\\tail\\r\n# env-dep:PLAIN=a=b\n");
+    assert_eq!(info.env.get("DESCRIPTION"), Some(&Some("line one\nline two\\tail\r".to_string())));
+    assert_eq!(info.env.get("PLAIN"), Some(&Some("a=b".to_string())));
+  }
+
+  #[test]
+  fn the_developer_tools_identity_follows_the_linker_and_the_sdk_under_a_developer_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let ld = dir.path().join("Toolchains/XcodeDefault.xctoolchain/usr/bin/ld");
+    let sdks = dir.path().join("Platforms/MacOSX.platform/Developer/SDKs");
+    std::fs::create_dir_all(ld.parent().unwrap()).unwrap();
+    std::fs::write(&ld, "ld 1").unwrap();
+    for version in ["15.2", "26.0"] {
+      std::fs::create_dir_all(sdks.join(format!("MacOSX{version}.sdk"))).unwrap();
+      std::fs::write(sdks.join(format!("MacOSX{version}.sdk/SDKSettings.json")), version).unwrap();
+    }
+    std::os::unix::fs::symlink("MacOSX15.2.sdk", sdks.join("MacOSX.sdk")).unwrap();
+
+    let first = developer_tools_identity(dir.path());
+    assert_eq!(first, developer_tools_identity(dir.path()));
+
+    std::fs::write(&ld, "linker 2").unwrap();
+    let relinked = developer_tools_identity(dir.path());
+    assert_ne!(first, relinked, "a replaced linker");
+
+    std::fs::remove_file(sdks.join("MacOSX.sdk")).unwrap();
+    std::os::unix::fs::symlink("MacOSX26.0.sdk", sdks.join("MacOSX.sdk")).unwrap();
+    assert_ne!(relinked, developer_tools_identity(dir.path()), "another SDK");
   }
 
   struct Fixed;

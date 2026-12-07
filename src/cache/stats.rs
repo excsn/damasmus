@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 const FILE: &str = "cache-stats.log";
@@ -27,14 +26,9 @@ impl Event {
   }
 }
 
-/// Appends one line to the stats log. Lines are short single writes on an `O_APPEND` file,
-/// so concurrent rustc invocations do not interleave.
+/// Appends one line to the stats log.
 pub fn record(state_dir: &Path, event: Event, crate_name: &str, millis: u128, detail: &str) {
-  let line = format!("{} {millis} {crate_name} {detail}\n", event.code());
-  let _ = std::fs::create_dir_all(state_dir);
-  if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(state_dir.join(FILE)) {
-    let _ = file.write_all(line.as_bytes());
-  }
+  super::log::append(&state_dir.join(FILE), &format!("{} {millis} {crate_name} {detail}\n", event.code()));
 }
 
 #[derive(Debug, Default)]
@@ -50,12 +44,9 @@ pub struct Totals {
   pub reasons: BTreeMap<String, u64>,
 }
 
+/// What the lines the stats log still holds add up to.
 pub fn totals(state_dir: &Path) -> io::Result<Totals> {
-  let text = match std::fs::read_to_string(state_dir.join(FILE)) {
-    Ok(text) => text,
-    Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-    Err(e) => return Err(e),
-  };
+  let text = super::log::read(&state_dir.join(FILE))?;
   let mut t = Totals::default();
   for line in text.lines() {
     let mut parts = line.splitn(4, ' ');
@@ -91,8 +82,5 @@ pub fn totals(state_dir: &Path) -> io::Result<Totals> {
 }
 
 pub fn clear(state_dir: &Path) -> io::Result<()> {
-  match std::fs::remove_file(state_dir.join(FILE)) {
-    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-    _ => Ok(()),
-  }
+  super::log::clear(&state_dir.join(FILE))
 }

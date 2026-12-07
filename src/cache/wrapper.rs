@@ -207,13 +207,15 @@ fn store_compile(
   digests: &dyn Digests,
 ) -> io::Result<Option<crate::measure::Digest>> {
   let dep_info = key::parse_dep_info(&std::fs::read_to_string(roots.out_dir.join(format!("{}.d", inv.stem())))?);
+  let (key, inputs) = key::finish(base, cwd, roots, &dep_info, digests)?;
+  // Checked after hashing: a file unmodified since the compile started was hashed with the
+  // contents the compile read.
   for file in &dep_info.files {
     let modified = std::fs::metadata(cwd.join(file))?.modified()?;
     if modified > compiled.started {
       return Ok(None);
     }
   }
-  let (key, inputs) = key::finish(base, cwd, roots, &dep_info, digests)?;
   let package = std::env::var("CARGO_PKG_NAME").ok();
   let _ = super::explain::record(&ctx.state_dir, package.as_deref(), inv.crate_name.as_deref().unwrap_or("-"), &key, &inputs);
   ctx.store.put(&key, roots, names, compiled.stdout, compiled.stderr, compiled.session)?;
@@ -338,4 +340,78 @@ fn compile(rustc: &OsString, args: &[OsString]) -> io::Result<(i32, Vec<u8>, Vec
   let stdout = out.join().unwrap_or_default();
   let stderr = err.join().unwrap_or_default();
   Ok((status.code().unwrap_or(1), stdout, stderr))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Hashes a file's contents, after saving a new version of one file. It does not hash
+  /// through [`key::Direct`], whose counters other tests read.
+  struct EditsBeforeHashing {
+    source: PathBuf,
+  }
+
+  impl Digests for EditsBeforeHashing {
+    fn digest(&self, path: &Path) -> io::Result<crate::measure::Digest> {
+      if path == self.source {
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(path, "pub fn edited() {}\n")?;
+      }
+      Ok(*blake3::hash(&std::fs::read(path)?).as_bytes())
+    }
+  }
+
+  #[test]
+  fn a_compile_whose_source_is_saved_again_before_it_is_keyed_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out_dir = root.join("target/debug/deps");
+    let source = root.join("src/lib.rs");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, "pub fn original() {}\n").unwrap();
+    std::fs::write(out_dir.join("libx-1.rmeta"), "compiled from the original").unwrap();
+    std::fs::write(
+      out_dir.join("x-1.d"),
+      format!("{0}/libx-1.rmeta: {1}\n\n{1}:\n", out_dir.display(), source.display()),
+    )
+    .unwrap();
+
+    let raw: Vec<OsString> = [
+      "--crate-name",
+      "x",
+      &source.to_string_lossy(),
+      "--crate-type",
+      "lib",
+      "--emit=dep-info,metadata",
+      "-C",
+      "extra-filename=-1",
+      "--out-dir",
+      &out_dir.to_string_lossy(),
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let inv = Invocation::parse(&raw);
+    let roots = Roots { out_dir, workspace: None };
+    let ctx = Context {
+      state_dir: root.join("state"),
+      store: Store::new(root.join("store")),
+      declared: key::Declared::default(),
+    };
+    let digests = EditsBeforeHashing { source };
+    let base = key::base(b"rustc 1.0", &raw, &inv, &root, &roots, &ctx.declared, &digests).unwrap();
+    let manifest = key::manifest_key(&base);
+    let names = inv.output_names();
+    let compiled = Compiled {
+      stdout: b"",
+      stderr: b"",
+      started: std::time::SystemTime::now(),
+      session: None,
+    };
+
+    let stored = store_compile(&ctx, &inv, &base, &root, &manifest, &roots, &names, &compiled, &digests).unwrap();
+    assert_eq!(stored, None, "the stored outputs would be the original's under the edited file's key");
+  }
 }

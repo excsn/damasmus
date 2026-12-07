@@ -53,13 +53,19 @@ fn read(config: &Path) -> io::Result<DocumentMut> {
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", config.display())))
 }
 
+/// Replaces the config file with `doc` by a rename. A config that is a symlink stays one: the
+/// file it names is the one replaced, with the mode it had.
 fn write(config: &Path, doc: &DocumentMut) -> io::Result<()> {
-  if let Some(dir) = config.parent() {
+  let target = std::fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+  if let Some(dir) = target.parent() {
     std::fs::create_dir_all(dir)?;
   }
-  let temp = config.with_extension("damasmus-tmp");
+  let temp = target.with_extension("damasmus-tmp");
   std::fs::write(&temp, doc.to_string())?;
-  std::fs::rename(&temp, config)
+  if let Ok(existing) = std::fs::metadata(&target) {
+    std::fs::set_permissions(&temp, existing.permissions())?;
+  }
+  std::fs::rename(&temp, &target)
 }
 
 fn wrapper_of(doc: &DocumentMut) -> Option<String> {

@@ -8,6 +8,7 @@ pub mod client;
 pub mod explain;
 pub mod incremental;
 pub mod key;
+mod log;
 pub mod protocol;
 pub mod shadow;
 pub mod stats;

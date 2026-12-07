@@ -128,7 +128,9 @@ fn replace_one(swap: &Swap, path: &Path, journal: &Journal) -> io::Result<bool> 
   result
 }
 
-fn run_swap(swap: Swap, journal: &Journal, dry_run: bool) -> Outcome {
+/// Carries out one swap. Without a journal it is a dry run: the swap is checked and reported
+/// and nothing is written.
+fn run_swap(swap: Swap, journal: Option<&Journal>) -> Outcome {
   let failed = |path: &Path, e: io::Error| Outcome::Failed(ScanError::new(path, e));
   match (Stamp::now(&swap.keep), Stamp::now(&swap.paths[0])) {
     (Ok(keep), Ok(target)) if keep == swap.keep_stamp && target == swap.stamp => {}
@@ -136,14 +138,14 @@ fn run_swap(swap: Swap, journal: &Journal, dry_run: bool) -> Outcome {
     (_, Err(e)) => return failed(&swap.paths[0], e),
     _ => return Outcome::Changed,
   }
-  if dry_run {
+  let Some(journal) = journal else {
     return Outcome::Swapped {
       at: swap.at,
       len: swap.stamp.len,
       keep: swap.keep.clone(),
       replaced: swap.paths.iter().map(|p| (p.clone(), swap.stamp.ino)).collect(),
     };
-  }
+  };
 
   let mut replaced = Vec::with_capacity(swap.paths.len());
   for path in &swap.paths {
@@ -165,12 +167,34 @@ fn run_swap(swap: Swap, journal: &Journal, dry_run: bool) -> Outcome {
   }
 }
 
+/// The lock a run that writes holds on the state dir for as long as it runs.
+fn run_lock(state_dir: &Path) -> io::Result<fs::File> {
+  fs::create_dir_all(state_dir)?;
+  let path = state_dir.join("dedup.lock");
+  let file = crate::flock::open(&path)?;
+  if crate::flock::try_exclusive(&file) {
+    Ok(file)
+  } else {
+    Err(io::Error::new(
+      io::ErrorKind::ResourceBusy,
+      format!("another dedup run holds {}", path.display()),
+    ))
+  }
+}
+
 /// Replaces every exact duplicate among the shareable files under `roots` with a clone of
-/// one kept copy, then saves the memo.
+/// one kept copy, then saves the memo. Fails when another run that writes is in progress on
+/// the same state dir. A dry run writes nothing, the journal included, so it runs beside one.
 pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
   let mut report = DedupReport::default();
-  let journal = Journal::open(&options.state_dir)?;
-  report.recovered_temps = journal.recover()?;
+  let run = if options.dry_run {
+    None
+  } else {
+    let lock = run_lock(&options.state_dir)?;
+    let journal = Journal::open(&options.state_dir)?;
+    report.recovered_temps = journal.recover()?;
+    Some((lock, journal))
+  };
 
   let memo = Memo::load(&options.state_dir).unwrap_or_else(|_| Memo::empty());
   let mut m = measure_with_memo(&options.roots, options.threads, Some(&memo)).await?;
@@ -223,9 +247,9 @@ pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
   }
 
   let dry_run = options.dry_run;
-  let worker_journal = journal.clone();
+  let worker_journal = run.as_ref().map(|(_, journal)| journal.clone());
   let mut pool = Pool::new(options.threads, options.threads * 4, move |swap| {
-    run_swap(swap, &worker_journal, dry_run)
+    run_swap(swap, worker_journal.as_ref())
   });
   let outcomes = pool.run_all(swaps).await;
   tokio::task::spawn_blocking(move || pool.shutdown())

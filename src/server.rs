@@ -5,7 +5,6 @@ use crate::pool::Service;
 use fibre_cache::{Cache, CacheBuilder};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,10 +61,8 @@ fn hash(path: PathBuf) -> Option<[u8; 32]> {
 /// Takes the server lock without waiting. `None` when another server holds it.
 fn take_lock(state_dir: &Path) -> io::Result<Option<File>> {
   std::fs::create_dir_all(state_dir)?;
-  let file = File::options().create(true).truncate(false).write(true).open(lock_path(state_dir))?;
-  // SAFETY: flock on a descriptor this function owns.
-  let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-  if rc == 0 { Ok(Some(file)) } else { Ok(None) }
+  let file = crate::flock::open(&lock_path(state_dir))?;
+  Ok(crate::flock::try_exclusive(&file).then_some(file))
 }
 
 impl Shared {
@@ -198,6 +195,9 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
               saved = report.compressed_saved,
               entries = report.removed_entries,
               bytes = report.removed_bytes,
+              manifests = report.removed_manifests,
+              locks = report.removed_locks,
+              temps = report.removed_temps,
               "store gc"
             );
             true

@@ -210,3 +210,51 @@ async fn prune_removes_incremental_units_older_than_the_limit() {
   assert!(fresh.exists());
   assert!(deps.exists());
 }
+
+#[tokio::test]
+async fn a_dry_run_leaves_an_interrupted_runs_temp_file_for_the_next_real_run() {
+  let f = fixture();
+  let temp = f.c.with_file_name("libserde-0123456789abcdef.rlib.damasmus-tmp");
+  write(&temp, b"partial");
+  damasmus::journal::Journal::open(&f.state).unwrap().intent(&temp).unwrap();
+
+  let planned = dedup(&DedupOptions {
+    dry_run: true,
+    ..options(&f)
+  })
+  .await
+  .unwrap();
+  assert_eq!(planned.recovered_temps, 0);
+  assert!(temp.exists());
+
+  let done = dedup(&options(&f)).await.unwrap();
+  assert_eq!(done.recovered_temps, 1);
+  assert!(!temp.exists());
+}
+
+#[tokio::test]
+async fn a_run_is_refused_while_another_run_holds_the_state_dir() {
+  use std::os::fd::AsRawFd;
+  let f = fixture();
+  fs::create_dir_all(&f.state).unwrap();
+  let running = fs::File::options().create(true).truncate(false).write(true).open(f.state.join("dedup.lock")).unwrap();
+  // SAFETY: flock on a descriptor this test owns.
+  assert_eq!(unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+  let inodes: Vec<u64> = [&f.a, &f.b, &f.c].iter().map(|p| fs::metadata(p).unwrap().ino()).collect();
+
+  let refused = dedup(&options(&f)).await;
+  assert!(refused.is_err(), "{refused:?}");
+  let after: Vec<u64> = [&f.a, &f.b, &f.c].iter().map(|p| fs::metadata(p).unwrap().ino()).collect();
+  assert_eq!(after, inodes);
+
+  let planned = dedup(&DedupOptions {
+    dry_run: true,
+    ..options(&f)
+  })
+  .await
+  .unwrap();
+  assert_eq!(planned.swapped_files, 2, "a dry run only reads, so it runs beside a real one");
+
+  drop(running);
+  assert_eq!(dedup(&options(&f)).await.unwrap().swapped_files, 2);
+}

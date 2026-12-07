@@ -148,7 +148,7 @@ impl Store {
   /// The entry for `key` if it holds every file in `names`, marked as used now.
   pub fn get(&self, key: &Digest, names: &[String]) -> Option<Entry> {
     let dir = self.entry_dir(key);
-    if !names.iter().all(|name| stored(&dir, name).is_some()) || !dir.join("stderr").is_file() {
+    if !holds(&dir, names) {
       return None;
     }
     if let Ok(file) = fs::File::create(dir.join("last-used")) {
@@ -159,8 +159,8 @@ impl Store {
 
   /// Stores a finished compile. `names` are files in `out_dir`; the `.d` file and the
   /// captured output are stored with the out-dir replaced by the token. `session` is the
-  /// incremental session the compile finalized, stored under `incremental/`. A concurrent
-  /// writer of the same key wins and this one is dropped.
+  /// incremental session the compile finalized, stored under `incremental/`. An entry already
+  /// there with every output stays and this one is dropped. One missing an output is replaced.
   pub fn put(
     &self,
     key: &Digest,
@@ -203,7 +203,14 @@ impl Store {
       fs::create_dir_all(dest.parent().expect("entry dirs have a parent"))?;
       match fs::rename(&temp, &dest) {
         Ok(()) => Ok(()),
-        Err(_) if dest.join("stderr").is_file() => Ok(()),
+        Err(_) if holds(&dest, names) => Ok(()),
+        Err(_) if dest.is_dir() => {
+          fs::remove_dir_all(&dest)?;
+          match fs::rename(&temp, &dest) {
+            Err(e) if !holds(&dest, names) => Err(e),
+            _ => Ok(()),
+          }
+        }
         Err(e) => Err(e),
       }
     })();
@@ -214,17 +221,18 @@ impl Store {
   /// Takes the in-flight lock for a manifest key, waiting while another process holds it. The
   /// lock is released when the returned file is dropped or the process exits.
   pub fn lock(&self, manifest: &Digest) -> io::Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
     let dir = self.root.join("locks");
     fs::create_dir_all(&dir)?;
-    let file = fs::File::options().create(true).truncate(false).write(true).open(dir.join(hex(manifest)))?;
+    let path = dir.join(hex(manifest));
     loop {
-      // SAFETY: the descriptor belongs to `file`, which outlives the call.
-      if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } == 0 {
+      let file = crate::flock::open(&path)?;
+      crate::flock::exclusive(&file)?;
+      // GC removes lock files nothing holds. One it removed while this waited is no longer
+      // the file other compiles open, so the lock is taken again on the one that is.
+      let ours = file.metadata()?;
+      if fs::metadata(&path).is_ok_and(|now| now.ino() == ours.ino() && now.dev() == ours.dev()) {
         return Ok(file);
-      }
-      let error = io::Error::last_os_error();
-      if error.kind() != io::ErrorKind::Interrupted {
-        return Err(error);
       }
     }
   }
@@ -235,9 +243,13 @@ impl Store {
   }
 
   /// The files and environment variable names the last compile under this manifest key read,
-  /// with paths under the build root moved to this build's.
+  /// with paths under the build root moved to this build's. Marks the manifest as used now.
   pub fn manifest(&self, key: &Digest, roots: &Roots) -> Option<(Vec<PathBuf>, Vec<String>)> {
-    let bytes = roots.from_token(&fs::read(self.manifest_path(key)).ok()?);
+    let path = self.manifest_path(key);
+    let bytes = roots.from_token(&fs::read(&path).ok()?);
+    if let Ok(file) = fs::File::options().write(true).open(&path) {
+      let _ = file.set_modified(SystemTime::now());
+    }
     let mut files = Vec::new();
     let mut env = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
@@ -309,7 +321,9 @@ impl Store {
 
   /// Compresses the stored files no target dir shares in entries unused for at least
   /// `compress_after`, then removes the least recently used entries until the store holds at
-  /// most `budget` bytes.
+  /// most `budget` bytes. Then removes what no entry it kept can use: manifests last used
+  /// before the oldest of them, lock files nothing holds and directories an interrupted
+  /// [`Store::put`] left.
   pub fn gc(&self, budget: u64, compress_after: Duration) -> io::Result<GcReport> {
     let mut report = GcReport::default();
     let now = SystemTime::now();
@@ -321,18 +335,91 @@ impl Store {
     let mut entries = self.entries()?;
     let mut total: u64 = entries.iter().map(|e| e.1).sum();
     entries.sort_by_key(|e| e.2);
-    for (dir, size, _) in entries {
-      if total <= budget {
-        break;
-      }
-      if fs::remove_dir_all(&dir).is_ok() {
+    let mut oldest_kept = None;
+    for (dir, size, used) in entries {
+      if total > budget && fs::remove_dir_all(&dir).is_ok() {
         total -= size;
         report.removed_entries += 1;
         report.removed_bytes += size;
+      } else if oldest_kept.is_none() {
+        oldest_kept = Some(used);
       }
     }
+    self.sweep_manifests(oldest_kept.unwrap_or(now), &mut report);
+    self.sweep_locks(now, &mut report);
+    self.sweep_tmp(now, &mut report);
     Ok(report)
   }
+
+  /// Removes the manifests last used more than [`MANIFEST_SLACK`] before `oldest_kept`, the
+  /// last use of the oldest entry GC kept. A hit reads its manifest just before it marks its
+  /// entry, so such a manifest leads to no entry that is still there.
+  fn sweep_manifests(&self, oldest_kept: SystemTime, report: &mut GcReport) {
+    let root = self.root.join("manifests");
+    let marker = root.join(TRACKED_SINCE);
+    let Ok(tracked_since) = fs::metadata(&marker).and_then(|m| m.modified()) else {
+      if root.is_dir() {
+        let _ = fs::File::create(&marker);
+      }
+      return;
+    };
+    let Some(cutoff) = oldest_kept.checked_sub(MANIFEST_SLACK) else { return };
+    for shard in fs::read_dir(&root).into_iter().flatten().flatten() {
+      for manifest in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+        let Ok(written) = manifest.metadata().and_then(|m| m.modified()) else { continue };
+        if written.max(tracked_since) < cutoff && fs::remove_file(manifest.path()).is_ok() {
+          report.removed_manifests += 1;
+        }
+      }
+    }
+  }
+
+  /// Removes the lock files older than [`STALE_AFTER`] that no compile holds or waits behind.
+  fn sweep_locks(&self, now: SystemTime, report: &mut GcReport) {
+    for lock in fs::read_dir(self.root.join("locks")).into_iter().flatten().flatten() {
+      if !older_than(&lock, now, STALE_AFTER) {
+        continue;
+      }
+      let Ok(file) = fs::File::options().write(true).open(lock.path()) else { continue };
+      if crate::flock::try_exclusive(&file) && fs::remove_file(lock.path()).is_ok() {
+        report.removed_locks += 1;
+      }
+    }
+  }
+
+  /// Removes the directories under `tmp/` older than [`STALE_AFTER`], which a `put` that was
+  /// killed left behind.
+  fn sweep_tmp(&self, now: SystemTime, report: &mut GcReport) {
+    for temp in fs::read_dir(self.root.join("tmp")).into_iter().flatten().flatten() {
+      if older_than(&temp, now, STALE_AFTER) && fs::remove_dir_all(temp.path()).is_ok() {
+        report.removed_temps += 1;
+      }
+    }
+  }
+}
+
+/// How long a lock file or a `tmp/` directory goes untouched before GC takes it for left behind.
+const STALE_AFTER: Duration = Duration::from_secs(3600);
+
+/// How far before the oldest kept entry's last use a manifest's own has to be for GC to
+/// remove it.
+const MANIFEST_SLACK: Duration = Duration::from_secs(3600);
+
+/// A file in `manifests/` whose modification time is when reads began to mark manifests as
+/// used. A manifest written before that counts as used then: its own time says only when a
+/// compile last wrote it.
+const TRACKED_SINCE: &str = "tracked-since";
+
+fn older_than(entry: &fs::DirEntry, now: SystemTime, age: Duration) -> bool {
+  entry
+    .metadata()
+    .and_then(|m| m.modified())
+    .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|elapsed| elapsed >= age))
+}
+
+/// Whether an entry dir holds every output in `names` and the captured output.
+fn holds(dir: &Path, names: &[String]) -> bool {
+  names.iter().all(|name| stored(dir, name).is_some()) && dir.join("stderr").is_file()
 }
 
 /// What one [`Store::gc`] did.
@@ -343,6 +430,10 @@ pub struct GcReport {
   pub compressed_saved: u64,
   pub removed_entries: usize,
   pub removed_bytes: u64,
+  pub removed_manifests: usize,
+  pub removed_locks: usize,
+  /// Directories an interrupted [`Store::put`] left in `tmp/`.
+  pub removed_temps: usize,
 }
 
 /// The suffix of a stored file compressed with zstd.
@@ -656,6 +747,108 @@ mod tests {
     assert_eq!(report.removed_entries, 1);
     assert!(!store.entry_dir(&[0; 32]).exists(), "the oldest entry goes first");
     assert!(store.entry_dir(&[2; 32]).exists());
+  }
+
+  fn backdate(path: &Path, seconds: u64) {
+    let when = SystemTime::now() - Duration::from_secs(seconds);
+    fs::File::open(path).unwrap().set_times(FileTimes::new().set_modified(when)).unwrap();
+  }
+
+  /// A store with an out-dir holding one 1000-byte output, `a.rlib`.
+  fn store_with_output() -> (tempfile::TempDir, Store, Roots, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("a.rlib"), vec![0u8; 1000]).unwrap();
+    (dir, store, Roots { out_dir: out, workspace: None }, vec!["a.rlib".to_string()])
+  }
+
+  #[test]
+  fn gc_removes_lock_files_nothing_holds_and_keeps_a_held_one() {
+    let (_dir, store, _, _) = store_with_output();
+    let held = store.lock(&[1; 32]).unwrap();
+    drop(store.lock(&[2; 32]).unwrap());
+    let locks = store.root().join("locks");
+    backdate(&locks.join(hex(&[1; 32])), 7200);
+    backdate(&locks.join(hex(&[2; 32])), 7200);
+    drop(store.lock(&[3; 32]).unwrap());
+
+    store.gc(u64::MAX, Duration::MAX).unwrap();
+    assert!(locks.join(hex(&[1; 32])).exists(), "a compile is waiting behind this one");
+    assert!(!locks.join(hex(&[2; 32])).exists());
+    assert!(locks.join(hex(&[3; 32])).exists(), "a lock file just created may be about to be taken");
+    drop(held);
+  }
+
+  #[test]
+  fn gc_removes_what_an_interrupted_put_left_in_tmp() {
+    let (_dir, store, _, _) = store_with_output();
+    let tmp = store.root().join("tmp");
+    let stale = tmp.join(format!("{}.4242", hex(&[3; 32])));
+    let recent = tmp.join(format!("{}.4243", hex(&[4; 32])));
+    for dir in [&stale, &recent] {
+      fs::create_dir_all(dir).unwrap();
+      fs::write(dir.join("a.rlib"), b"partial").unwrap();
+    }
+    backdate(&stale, 7200);
+
+    store.gc(u64::MAX, Duration::MAX).unwrap();
+    assert!(!stale.exists());
+    assert!(recent.exists(), "a put may still be writing it");
+  }
+
+  #[test]
+  fn gc_removes_manifests_last_used_before_every_entry_it_keeps() {
+    let (_dir, store, roots, names) = store_with_output();
+    let sources = [PathBuf::from("src/lib.rs")];
+    store.put(&[1; 32], &roots, &names, b"", b"", None).unwrap();
+    store.put_manifest(&[11; 32], &roots, &sources, &[]).unwrap();
+    store.put(&[2; 32], &roots, &names, b"", b"", None).unwrap();
+    store.put_manifest(&[12; 32], &roots, &sources, &[]).unwrap();
+    backdate(&store.entry_dir(&[1; 32]).join("last-used"), 2 * 24 * 3600);
+    backdate(&store.manifest_path(&[11; 32]), 2 * 24 * 3600);
+    let tracked_since = store.root().join("manifests/tracked-since");
+    fs::write(&tracked_since, b"").unwrap();
+    backdate(&tracked_since, 30 * 24 * 3600);
+
+    let report = store.gc(1500, Duration::MAX).unwrap();
+    assert_eq!(report.removed_entries, 1);
+    assert!(store.manifest(&[11; 32], &roots).is_none(), "its last use is older than the oldest entry kept");
+    assert!(store.manifest(&[12; 32], &roots).is_some());
+  }
+
+  #[test]
+  fn gc_keeps_manifests_whose_use_was_not_tracked_yet() {
+    let (_dir, store, roots, names) = store_with_output();
+    let sources = [PathBuf::from("src/lib.rs")];
+    store.put(&[1; 32], &roots, &names, b"", b"", None).unwrap();
+    store.put_manifest(&[11; 32], &roots, &sources, &[]).unwrap();
+    backdate(&store.manifest_path(&[11; 32]), 2 * 24 * 3600);
+
+    store.gc(u64::MAX, Duration::MAX).unwrap();
+    assert!(store.manifest(&[11; 32], &roots).is_some(), "a store older than use tracking has manifests with old times that are in use");
+  }
+
+  #[test]
+  fn putting_an_entry_again_restores_an_output_it_lost() {
+    let (_dir, store, roots, names) = store_with_output();
+    let key = [5u8; 32];
+    store.put(&key, &roots, &names, b"", b"", None).unwrap();
+    fs::remove_file(store.entry_dir(&key).join("a.rlib")).unwrap();
+    assert!(store.get(&key, &names).is_none());
+
+    store.put(&key, &roots, &names, b"", b"", None).unwrap();
+    assert!(store.get(&key, &names).is_some());
+  }
+
+  #[test]
+  fn putting_a_complete_entry_again_keeps_the_first() {
+    let (_dir, store, roots, names) = store_with_output();
+    let key = [6u8; 32];
+    store.put(&key, &roots, &names, b"", b"first", None).unwrap();
+    store.put(&key, &roots, &names, b"", b"second", None).unwrap();
+    assert_eq!(store.get(&key, &names).unwrap().stderr(&roots).unwrap(), b"first");
   }
 
   #[test]

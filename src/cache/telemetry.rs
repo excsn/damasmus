@@ -3,8 +3,7 @@
 //!
 //! A wrapper is one process per invocation, so the digest counters are process globals.
 
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,29 +183,18 @@ impl Row {
   }
 }
 
-/// Appends `row` to the log. One short write on an `O_APPEND` file, so concurrent
-/// invocations do not interleave.
+/// Appends `row` to the log.
 pub fn record(state_dir: &Path, row: &Row) {
-  let _ = std::fs::create_dir_all(state_dir);
-  if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(state_dir.join(FILE)) {
-    let _ = file.write_all(row.line().as_bytes());
-  }
+  super::log::append(&state_dir.join(FILE), &row.line());
 }
 
-/// Every row in the log. A line that does not parse is skipped.
+/// Every row the log still holds. A line that does not parse is skipped.
 pub fn rows(state_dir: &Path) -> io::Result<Vec<Row>> {
-  match std::fs::read_to_string(state_dir.join(FILE)) {
-    Ok(text) => Ok(text.lines().filter_map(Row::parse).collect()),
-    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-    Err(e) => Err(e),
-  }
+  Ok(super::log::read(&state_dir.join(FILE))?.lines().filter_map(Row::parse).collect())
 }
 
 pub fn clear(state_dir: &Path) -> io::Result<()> {
-  match std::fs::remove_file(state_dir.join(FILE)) {
-    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-    _ => Ok(()),
-  }
+  super::log::clear(&state_dir.join(FILE))
 }
 
 /// Which rows a summary covers.

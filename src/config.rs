@@ -5,22 +5,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// damasmus settings, read from `$DAMASMUS_CONFIG` or `~/.config/damasmus/config.yaml`.
-/// Every key is optional.
+/// Every key is optional. A key the config does not have is an error.
 ///
 /// ```yaml
 /// roots: [~/excsn, ~/projects]
 /// threads: 8
-/// state_dir: ~/Library/Caches/damasmus
+/// stateDir: ~/Library/Caches/damasmus
 /// dedup:
-///   min_age_secs: 600
+///   minAgeSecs: 600
 /// prune:
-///   older_than_days: 14
+///   olderThanDays: 14
 /// cache:
-///   store_dir: ~/Library/Caches/damasmus/store
-///   budget_gib: 50
+///   storeDir: ~/Library/Caches/damasmus/store
+///   budgetGib: 50
 /// ```
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
   pub roots: Vec<String>,
   pub threads: Option<usize>,
@@ -31,19 +31,19 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DedupConfig {
   pub min_age_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PruneConfig {
   pub older_than_days: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheConfig {
   pub store_dir: Option<String>,
   pub budget_gib: u64,
@@ -182,12 +182,44 @@ mod tests {
   fn a_partial_config_file_keeps_the_other_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.yaml");
-    std::fs::write(&path, "roots: [\"/r1\", \"~/r2\"]\nprune:\n  older_than_days: 3\n").unwrap();
+    std::fs::write(&path, "roots: [\"/r1\", \"~/r2\"]\nprune:\n  olderThanDays: 3\n").unwrap();
     let (store, _mgr) = c5store::create_c5store(vec![path], None).unwrap();
     let config: Config = store.get_into_struct("").unwrap();
     assert_eq!(config.roots(), vec![PathBuf::from("/r1"), home().join("r2")]);
     assert_eq!(config.prune.older_than_days, 3);
     assert_eq!(config.dedup.min_age_secs, 600);
     assert_eq!(config.cache.budget_gib, 50);
+  }
+
+  fn read(text: &str) -> Result<Config, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, text).unwrap();
+    let (store, _mgr) = c5store::create_c5store(vec![path], None).unwrap();
+    store.get_into_struct("").map_err(|e| e.to_string())
+  }
+
+  #[test]
+  fn every_key_is_camel_case() {
+    let config = read(
+      "roots: [/r]\nthreads: 3\nstateDir: /s\ndedup:\n  minAgeSecs: 5\nprune:\n  olderThanDays: 3\ncache:\n  storeDir: /c\n  budgetGib: 7\n  keyEnv: [DATABASE_URL]\n  keyPaths: [schema]\n  compressAfterHours: 2\n",
+    )
+    .unwrap();
+    assert_eq!(config.threads, Some(3));
+    assert_eq!(config.state_dir.as_deref(), Some("/s"));
+    assert_eq!(config.dedup.min_age_secs, 5);
+    assert_eq!(config.prune.older_than_days, 3);
+    assert_eq!(config.cache.store_dir.as_deref(), Some("/c"));
+    assert_eq!(config.cache.budget_gib, 7);
+    assert_eq!(config.cache.key_env, vec!["DATABASE_URL"]);
+    assert_eq!(config.cache.key_paths, vec!["schema"]);
+    assert_eq!(config.cache.compress_after_hours, 2);
+  }
+
+  #[test]
+  fn a_key_the_config_does_not_have_is_an_error() {
+    for text in ["state_dir: /s\n", "dedup:\n  min_age_secs: 5\n", "cache:\n  budgetGb: 7\n", "rots: [/r]\n"] {
+      assert!(read(text).is_err(), "{text:?} was read without complaint");
+    }
   }
 }

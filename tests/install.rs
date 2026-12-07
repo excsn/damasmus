@@ -163,3 +163,26 @@ fn status_reports_the_wrapper_setting() {
   let out = ok(damasmus(&f, &["install", "--status"]));
   assert!(out.contains(&exe()), "{out}");
 }
+
+#[test]
+fn install_and_uninstall_write_through_a_symlinked_cargo_config() {
+  let f = fixture();
+  let real = f.home.join("dotfiles/cargo-config.toml");
+  let link = f.cargo_home.join("config.toml");
+  fs::create_dir_all(real.parent().unwrap()).unwrap();
+  fs::create_dir_all(&f.cargo_home).unwrap();
+  fs::write(&real, "[net]\ngit-fetch-with-cli = true\n").unwrap();
+  std::os::unix::fs::symlink(&real, &link).unwrap();
+
+  ok(damasmus(&f, &["install"]));
+  assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+  let installed = fs::read_to_string(&real).unwrap();
+  assert!(installed.contains(&format!("rustc-wrapper = \"{}\"", exe())), "{installed}");
+  assert!(installed.contains("git-fetch-with-cli = true"), "{installed}");
+
+  ok(damasmus(&f, &["uninstall"]));
+  assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+  let removed = fs::read_to_string(&real).unwrap();
+  assert!(!removed.contains("rustc-wrapper"), "{removed}");
+  assert!(removed.contains("git-fetch-with-cli = true"), "{removed}");
+}

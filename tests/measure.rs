@@ -135,3 +135,27 @@ async fn markdown_report_names_the_numbers() {
   assert!(text.contains("| serde |"), "{text}");
   assert!(text.contains("Target dirs: 2"), "{text}");
 }
+
+#[tokio::test]
+async fn cargo_homes_registry_and_git_caches_are_not_target_dirs() {
+  let root = tempfile::tempdir().unwrap();
+  let home = root.path().join("cargo_home");
+  write(&home.join("registry/CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&home.join("git/CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&home.join("registry/cache/index.crates.io-1949cf8c6b5b557f/foo-1.0.0.crate"), b"crate");
+  write(&home.join("registry/src/index.crates.io-1949cf8c6b5b557f/foo-1.0.0/build/gen.rs"), &serde_bytes());
+  write(&home.join("registry/src/index.crates.io-1949cf8c6b5b557f/bar-1.0.0/build/gen.rs"), &serde_bytes());
+  write(&home.join("git/db/repo-0123456789abcdef/HEAD"), b"ref");
+  write(&home.join("git/checkouts/repo-0123456789abcdef/1a2b3c4/deps/x.rs"), b"x");
+  let target = root.path().join("proj/target");
+  write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&target.join("debug/deps/liba-1111111111111111.rlib"), b"a");
+  let cross = root.path().join("cross/target");
+  write(&cross.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  write(&cross.join("aarch64-apple-darwin/release/deps/libb-2222222222222222.rlib"), b"bb");
+
+  let m = measure(&[root.path().to_path_buf()], 2).await.unwrap();
+  let found: Vec<_> = m.targets.iter().map(|t| t.path.clone()).collect();
+  assert_eq!(found, vec![cross, target]);
+  assert!(m.hashes.is_empty(), "nothing inside Cargo home is hashed for sharing");
+}

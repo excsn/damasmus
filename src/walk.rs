@@ -10,9 +10,32 @@ const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
 /// Cargo's comment on the next line. Other tools (uv, for one) write the same signature.
 const CARGO_MARK: &[u8] = b"created by cargo";
 
-/// A Cargo target dir holds a `CACHEDIR.TAG` whose comment says Cargo wrote it. Cargo 1.98
-/// no longer writes `.rustc_info.json` there, so the tag is the marker that holds.
-pub fn is_cargo_target(dir: &Path) -> bool {
+/// The directories Cargo creates inside a profile dir such as `target/debug`.
+const LAYOUT: [&str; 4] = ["deps", "build", ".fingerprint", "incremental"];
+
+/// The directories directly inside `dir`. None when it cannot be listed.
+pub fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+  fs::read_dir(dir)
+    .into_iter()
+    .flatten()
+    .flatten()
+    .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+    .map(|entry| entry.path())
+}
+
+fn is_profile_dir(dir: &Path) -> bool {
+  LAYOUT.iter().any(|name| dir.join(name).is_dir())
+}
+
+/// Whether `dir` holds a profile dir, directly (`debug/`) or under a target triple
+/// (`aarch64-apple-darwin/release/`).
+fn holds_profile_dir(dir: &Path) -> bool {
+  subdirs(dir).any(|child| is_profile_dir(&child) || subdirs(&child).any(|inner| is_profile_dir(&inner)))
+}
+
+/// Whether `dir` holds a `CACHEDIR.TAG` whose comment says Cargo wrote it. Cargo 1.98 no
+/// longer writes `.rustc_info.json` into a target dir, so the tag is the marker that holds.
+fn is_cargo_tagged(dir: &Path) -> bool {
   let mut head = Vec::with_capacity(256);
   match fs::File::open(dir.join("CACHEDIR.TAG")) {
     Ok(file) => {
@@ -25,16 +48,20 @@ pub fn is_cargo_target(dir: &Path) -> bool {
   head.starts_with(CACHEDIR_SIGNATURE) && head.windows(CARGO_MARK.len()).any(|w| w == CARGO_MARK)
 }
 
-/// Every Cargo target dir under `root`. Does not follow symlinks, skips `.git` and does not
-/// look for target dirs inside one it found.
+/// Every Cargo target dir under `root`: a directory that carries Cargo's tag and holds a
+/// profile dir. The tag alone does not say so, since Cargo writes the same one into its
+/// home's `registry` and `git`. Does not follow symlinks, skips `.git` and does not look
+/// inside a directory Cargo tagged, whether it is a target dir or not.
 pub fn find_target_dirs(root: &Path) -> (Vec<PathBuf>, Vec<ScanError>) {
   let mut found = Vec::new();
   let mut errors = Vec::new();
   let mut stack = vec![root.to_path_buf()];
 
   while let Some(dir) = stack.pop() {
-    if is_cargo_target(&dir) {
-      found.push(dir);
+    if is_cargo_tagged(&dir) {
+      if holds_profile_dir(&dir) {
+        found.push(dir);
+      }
       continue;
     }
     let entries = match fs::read_dir(&dir) {

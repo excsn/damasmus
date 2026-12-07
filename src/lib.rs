@@ -10,6 +10,7 @@ pub mod cache;
 pub mod clone;
 pub mod config;
 pub mod dedup;
+mod flock;
 pub mod install;
 pub mod journal;
 pub mod measure;
