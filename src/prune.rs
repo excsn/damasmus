@@ -28,9 +28,9 @@ pub struct PruneReport {
   pub removed_units: usize,
   pub removed_bytes: u64,
   pub kept_units: usize,
-  /// Units a later compile replaced that no compile within `older_than` needed, each with
-  /// its records in `.fingerprint/`, its files in `deps/` and `examples/` and its directory
-  /// in `build/`.
+  /// Units no compile within `older_than` needed that a later compile replaced or that
+  /// nothing depends on any more, each with its records in `.fingerprint/`, its files in
+  /// `deps/` and `examples/` and its directory in `build/`.
   pub removed_artifact_units: usize,
   pub removed_artifact_bytes: u64,
   /// Object files beside the build's outputs that no debug map names.
@@ -129,9 +129,62 @@ fn remove(path: &Path, dry_run: bool, freed: &mut Freed) -> io::Result<u64> {
 /// The unit hashes to remove from each profile dir.
 type Stale = BTreeMap<PathBuf, BTreeSet<String>>;
 
-/// Removes the units of a target dir that a later compile replaced and no compile since
-/// `since` needed. A unit nothing replaced stays however old it is: Cargo would only build
-/// it again. Returns what it judged stale.
+/// The units compiled from Cargo home's registry or a git checkout there, going by the
+/// dep-info rustc wrote for each. A unit with none, as the run of a build script has none,
+/// counts when another unit of its package in the same profile dir does. Such a crate is
+/// only ever built because something depends on it.
+fn units_from_cargo_home(units: &Units) -> HashSet<usize> {
+  let home = crate::install::cargo_home();
+  let home = home.canonicalize().unwrap_or(home);
+  let caches = [home.join("registry"), home.join("git")];
+  let from_home = |dep_info: &Path| {
+    let text = fs::read_to_string(dep_info).unwrap_or_default();
+    let sources = crate::cache::key::parse_dep_info(&text).files;
+    sources.iter().any(|source| caches.iter().any(|cache| source.starts_with(cache)))
+  };
+
+  let profile_of = |unit: &crate::units::Unit| unit.dir.parent().and_then(Path::parent).map(Path::to_path_buf);
+  let profiles: BTreeSet<PathBuf> = units.all().iter().filter_map(profile_of).collect();
+  let mut dep_info: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+  for profile in profiles {
+    let mut dirs = vec![profile.join("deps")];
+    dirs.extend(walk::subdirs(&profile.join("build")));
+    for entry in dirs.iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()) {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      if let (true, Some(hash)) = (name.ends_with(".d"), unit_hash(&name)) {
+        dep_info.insert((profile.clone(), hash.to_string()), entry.path());
+      }
+    }
+  }
+
+  let mut packages: HashSet<(PathBuf, String)> = HashSet::new();
+  let mut found = HashSet::new();
+  for (index, unit) in units.all().iter().enumerate() {
+    let (Some(profile), Some(hash), Some(package)) = (profile_of(unit), unit.hash(), unit.package()) else { continue };
+    if dep_info.get(&(profile.clone(), hash.to_string())).is_some_and(|path| from_home(path)) {
+      found.insert(index);
+      packages.insert((profile, package.to_string()));
+    }
+  }
+  for (index, unit) in units.all().iter().enumerate() {
+    if let (Some(profile), Some(package)) = (profile_of(unit), unit.package())
+      && packages.contains(&(profile, package.to_string()))
+    {
+      found.insert(index);
+    }
+  }
+  found
+}
+
+/// Removes the units of a target dir that no compile since `since` needed and that nothing
+/// would build again as they are:
+///
+/// - one a later compile replaced
+/// - a crate from Cargo home that no unit left depends on, which is what removing a
+///   dependency from a project leaves behind
+///
+/// A unit of the project's own that nothing replaced stays however old it is: Cargo would
+/// only build it again. Returns what it judged stale.
 fn prune_units(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_run: bool, freed: &mut Freed, report: &mut PruneReport) -> Stale {
   let mut stale = Stale::new();
   let units = match Units::read(profiles) {
@@ -146,10 +199,27 @@ fn prune_units(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_run: 
     return stale;
   };
   let replaced = units.replaced();
-  for (index, unit) in units.all().iter().enumerate() {
-    let profile = unit.dir.parent().and_then(Path::parent);
-    let no_longer_needed = replaced.contains(&index) && !needed.contains(&index);
-    if let (true, Some(hash), Some(profile)) = (no_longer_needed, unit.hash(), profile) {
+  let count = units.all().len();
+  let mut going: HashSet<usize> = (0..count).filter(|index| replaced.contains(index) && !needed.contains(index)).collect();
+  // What goes can leave a dependency with nothing that uses it. That one's own
+  // dependencies are looked at in the next round.
+  let mut from_cargo_home = None;
+  loop {
+    let kept: HashSet<usize> = (0..count).filter(|index| !going.contains(index)).collect();
+    let unused: Vec<usize> = units.unused_among(&kept).into_iter().filter(|index| !needed.contains(index)).collect();
+    if unused.is_empty() {
+      break;
+    }
+    let dependencies = from_cargo_home.get_or_insert_with(|| units_from_cargo_home(&units));
+    let orphaned: Vec<usize> = unused.into_iter().filter(|index| dependencies.contains(index)).collect();
+    if orphaned.is_empty() {
+      break;
+    }
+    going.extend(orphaned);
+  }
+  for index in going {
+    let unit = &units.all()[index];
+    if let (Some(hash), Some(profile)) = (unit.hash(), unit.dir.parent().and_then(Path::parent)) {
       stale.entry(profile.to_path_buf()).or_default().insert(hash.to_string());
     }
   }
@@ -254,8 +324,8 @@ fn prune_artifacts(target: &Path, profiles: &[PathBuf], since: SystemTime, dry_r
 ///
 /// - the incremental compilation state of every crate not rebuilt in that time, which Cargo
 ///   recreates on the next build of that crate
-/// - every unit a later compile replaced that no compile in that time needed, going by
-///   Cargo's own records of what each unit depends on
+/// - every unit no compile in that time needed that a later compile replaced or that
+///   nothing depends on any more, going by Cargo's own records of what each unit depends on
 /// - every object file no debug map names
 /// - what the cache's shadow dir holds for no use
 ///

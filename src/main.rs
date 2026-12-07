@@ -469,7 +469,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       );
       println!("Kept {} units", r.kept_units);
       println!(
-        "{verb} {} replaced units no compile in {} days needed, {}",
+        "{verb} {} replaced or orphaned units no compile in {} days needed, {}",
         r.removed_artifact_units,
         older_than.as_secs() / 86_400,
         human(r.removed_artifact_bytes)

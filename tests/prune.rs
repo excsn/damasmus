@@ -44,7 +44,7 @@ async fn a_registry_crates_incremental_directory_is_left_alone() {
 /// as Cargo does while the unit compiles.
 fn unit(profile: &Path, dir: &str, fingerprint: u64, deps: &[u64], age_seconds: u64) {
   let records = profile.join(".fingerprint").join(dir);
-  let deps: Vec<String> = deps.iter().map(|d| format!("[1,\"dep\",false,{d}]")).collect();
+  let deps: Vec<String> = deps.iter().map(|d| format!("[{d},\"dep\",false,{d}]")).collect();
   write(&records.join("lib-x.json"), format!("{{\"rustc\":1,\"deps\":[{}],\"local\":[]}}", deps.join(",")).as_bytes());
   age(&records.join("lib-x.json"), age_seconds);
   if fingerprint != 0 {
@@ -142,11 +142,31 @@ async fn an_old_unit_no_later_compile_replaced_is_kept() {
   assert!(b.profile.join("deps/tool-9999999999999999").exists());
 }
 
+/// Cargo makes a unit's directory before it compiles the unit and fills it when the compile
+/// succeeds.
+#[tokio::test]
+async fn a_unit_cargo_planned_and_never_built_is_left_alone() {
+  let b = built();
+  for planned in ["ghost-1111111111111111", "ghost-2222222222222222"] {
+    fs::create_dir_all(b.profile.join(".fingerprint").join(planned)).unwrap();
+  }
+  write(&b.profile.join(".fingerprint/ghost-2222222222222222/invoked.timestamp"), b"This file has an mtime of when this was started.");
+  age(&b.profile.join(".fingerprint/ghost-2222222222222222/invoked.timestamp"), 40 * DAY);
+  write(&b.profile.join("build/ghost-1111111111111111/out/partial"), b"left by a build script that failed");
+
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert_eq!(done.removed_artifact_units, 2, "{done:?}");
+  assert!(b.profile.join(".fingerprint/ghost-1111111111111111").exists());
+  assert!(b.profile.join(".fingerprint/ghost-2222222222222222").exists());
+  assert!(b.profile.join("build/ghost-1111111111111111/out/partial").exists());
+}
+
 /// Writes a unit's records with the names Cargo gives them: `lib-<target>` for the unit and
 /// the target's name on each dependency. `fingerprint` 0 leaves out the fingerprint file.
 fn named_unit(profile: &Path, dir: &str, target: &str, fingerprint: u64, deps: &[(&str, u64)], age_seconds: u64) {
   let records = profile.join(".fingerprint").join(dir);
-  let deps: Vec<String> = deps.iter().map(|(name, d)| format!("[1,\"{name}\",false,{d}]")).collect();
+  let package_id = |name: &str| name.bytes().fold(7u64, |id, b| id.wrapping_mul(31).wrapping_add(u64::from(b)));
+  let deps: Vec<String> = deps.iter().map(|(name, d)| format!("[{},\"{name}\",false,{d}]", package_id(name))).collect();
   let json = records.join(format!("lib-{target}.json"));
   write(&json, format!("{{\"rustc\":1,\"deps\":[{}],\"local\":[]}}", deps.join(",")).as_bytes());
   age(&json, age_seconds);
@@ -222,7 +242,12 @@ mod with_cargo {
   }
 
   fn build(root: &Path) -> String {
+    build_with(root, &[])
+  }
+
+  fn build_with(root: &Path, env: &[(&str, &Path)]) -> String {
     let out = Command::new("cargo")
+      .envs(env.iter().copied())
       .args(["build", "-v", "--offline"])
       .current_dir(root.join("app"))
       .env("RUSTC_WRAPPER", DAMASMUS)
@@ -363,6 +388,47 @@ mod with_cargo {
       assert!(objects_before > objects_after, "{report}");
     }
   }
+
+  /// `app` depends on a crate from the registry, then drops it from its manifest.
+  #[test]
+  fn a_dependency_dropped_from_the_manifest_goes_and_the_build_stays_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cargo_home = root.join("cargo_home");
+    let extra = cargo_home.join("registry/src/index.crates.io-1949cf8c6b5b557f/extra-1.0.0");
+    text(&extra.join("Cargo.toml"), "[package]\nname = \"extra\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
+    text(&extra.join("src/lib.rs"), "pub fn word() -> &'static str { \"extra\" }\n");
+    let manifest = |dependencies: &str| format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}");
+    text(&root.join("app/Cargo.toml"), &manifest(&format!("extra = {{ path = \"{}\" }}\n", extra.display())));
+    text(&root.join("app/src/main.rs"), "fn main() { println!(\"{}\", extra::word()); }\n");
+    let env = [("CARGO_HOME", cargo_home.as_path())];
+    build_with(&root, &env);
+    let deps = root.join("app/target/debug/deps");
+    assert_eq!(in_deps(&deps, |name| name.starts_with("libextra-")).len(), 2, "its rlib and its metadata");
+
+    text(&root.join("app/Cargo.toml"), &manifest(""));
+    text(&root.join("app/src/main.rs"), "fn main() { println!(\"alone\"); }\n");
+    build_with(&root, &env);
+
+    let pruned = Command::new(DAMASMUS)
+      .args(["prune", "--older-than-days", "0"])
+      .arg(root.join("app"))
+      .env("CARGO_HOME", &cargo_home)
+      .env("DAMASMUS_CONFIG", root.join("no-config.yaml"))
+      .env("DAMASMUS_STATE_DIR", root.join("state"))
+      .env("DAMASMUS_STORE", root.join("store"))
+      .output()
+      .unwrap();
+    let report = String::from_utf8_lossy(&pruned.stdout).into_owned();
+    assert!(pruned.status.success(), "{}", String::from_utf8_lossy(&pruned.stderr));
+    assert!(report.contains("Errors: 0"), "{report}");
+    assert_eq!(in_deps(&deps, |name| name.contains("extra-")), Vec::<PathBuf>::new(), "{report}");
+
+    let again = build_with(&root, &env);
+    assert!(!again.contains("Compiling") && !again.contains("Running `"), "everything Cargo needs is still there:\n{again}");
+    let ran = Command::new(root.join("app/target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "alone");
+  }
 }
 
 #[tokio::test]
@@ -461,6 +527,54 @@ mod from_the_command_line {
     assert!(done.status.success(), "{}", text(&done.stderr));
     assert!(!object.exists());
     assert!(state.join("targets/built-in").exists(), "it is still a target dir");
+  }
+
+  /// `app` used to depend on `extra`, a crate from the registry, and no longer does.
+  #[test]
+  fn a_registry_crate_nothing_depends_on_any_more_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let cargo_home = root.join("cargo_home");
+    let target = root.join("p/target");
+    let profile = target.join("debug");
+    write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+    named_unit(&profile, "app-aaaaaaaaaaaaaaaa", "app", 10, &[("mid", 20)], 0);
+    named_unit(&profile, "app-eeeeeeeeeeeeeeee", "app", 11, &[("mid", 20), ("extra", 30)], 40 * DAY);
+    named_unit(&profile, "mid-bbbbbbbbbbbbbbbb", "mid", 20, &[], 40 * DAY);
+    named_unit(&profile, "extra-cccccccccccccccc", "extra", 30, &[("extra_dep", 40)], 40 * DAY);
+    named_unit(&profile, "extra_dep-dddddddddddddddd", "extra_dep", 40, &[], 40 * DAY);
+    named_unit(&profile, "tool-9999999999999999", "tool", 50, &[], 40 * DAY);
+    let registry = cargo_home.join("registry/src/index.crates.io-1949cf8c6b5b557f");
+    let dep_info = |unit: &str, source: &Path| {
+      write(&profile.join(format!("deps/{unit}.d")), format!("{0}/deps/lib{unit}.rmeta: {1}\n\n{1}:\n", profile.display(), source.display()).as_bytes());
+      write(&profile.join(format!("deps/lib{unit}.rlib")), b"!<arch>\n");
+    };
+    dep_info("extra-cccccccccccccccc", &registry.join("extra-1.0.0/src/lib.rs"));
+    dep_info("extra_dep-dddddddddddddddd", &registry.join("extra_dep-1.0.0/src/lib.rs"));
+    dep_info("mid-bbbbbbbbbbbbbbbb", &registry.join("mid-1.0.0/src/lib.rs"));
+    dep_info("tool-9999999999999999", &root.join("p/tool/src/lib.rs"));
+    let prune = |args: &[&str]| {
+      Command::new(DAMASMUS)
+        .args(args)
+        .arg(&target)
+        .env("CARGO_HOME", &cargo_home)
+        .env("DAMASMUS_CONFIG", state.join("no-config.yaml"))
+        .env("DAMASMUS_STATE_DIR", &state)
+        .output()
+        .unwrap()
+    };
+
+    let done = prune(&["prune"]);
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert!(text(&done.stdout).contains("Removed 3 replaced or orphaned units"), "{}", text(&done.stdout));
+    let kept = |unit: &str| profile.join(".fingerprint").join(unit).exists();
+    assert!(!kept("app-eeeeeeeeeeeeeeee"), "the build of app that a later one replaced");
+    assert!(!kept("extra-cccccccccccccccc") && !profile.join("deps/libextra-cccccccccccccccc.rlib").exists(), "only the old app used extra");
+    assert!(!kept("extra_dep-dddddddddddddddd"), "only extra used extra_dep");
+    assert!(kept("mid-bbbbbbbbbbbbbbbb"), "app still uses mid");
+    assert!(kept("tool-9999999999999999"), "a crate of the project's own that nothing depends on is a thing someone builds");
+    assert!(kept("app-aaaaaaaaaaaaaaaa"));
   }
 
   #[test]
