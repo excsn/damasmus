@@ -16,6 +16,7 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [Removing Units Nothing Needs](#removing-units-nothing-needs)
   * [Removing Object Files](#removing-object-files)
   * [Pruning Beside a Build](#pruning-beside-a-build)
+  * [Pruning on a Schedule](#pruning-on-a-schedule)
 * [Installing the Wrapper](#installing-the-wrapper)
   * [Running the Server at Login](#running-the-server-at-login)
   * [Checking and Undoing an Install](#checking-and-undoing-an-install)
@@ -81,6 +82,7 @@ dedup:
   minAgeSecs: 600
 prune:
   olderThanDays: 14
+  everyMins: 60
 cache:
   storeDir: ~/Library/Caches/damasmus/store
   budgetGib: 50
@@ -174,13 +176,36 @@ The same pass removes what the shadow dir holds for no use: links to files that 
 
 ### Pruning Beside a Build
 
-The last two rules judge files a build may be writing, so `prune` takes Cargo's own locks on a target dir first, without waiting. A target dir with a build running is skipped and counted:
+`prune` takes Cargo's own locks on a target dir before it removes anything there, without waiting. A build that starts while a target dir is being pruned waits for the prune, as it would for another build. A target dir with a build running is skipped and counted:
 
 ```text
 Skipped: 1 target dirs with a build running, 1 whose last build stopped halfway
 ```
 
 After a build that stopped halfway, on a compile error for example, Cargo's records name dependencies that have been replaced since. What each unit needs is then not known, so that target dir's units are left alone until a build completes. Its object files are still pruned.
+
+### Pruning on a Schedule
+
+```yaml
+roots: [~/excsn, ~/projects]
+prune:
+  everyMins: 60
+```
+
+The server prunes the target dirs under `roots` once `prune.everyMins` have passed since it last did. It needs `roots` in the config and prunes nothing without them. `everyMins: 0` turns it off. The time of the last prune is kept in the state dir, so a server that wrappers start on demand and that exits when idle still prunes when one is due. The server reads the config when it starts, so restart it after a change: `damasmus server --stop`.
+
+```sh
+damasmus server --status
+```
+
+```text
+pid 90731 up 60 s
+hits 0 misses 0
+digests from memo 0 hashed 0 memo entries 0
+prunes 1 freed 4 B last 0 min ago
+```
+
+The last line counts the prunes this server has run, what they freed and how long ago the last one finished.
 
 ## Installing the Wrapper
 
@@ -351,7 +376,7 @@ damasmus server --stop
 damasmus server --idle-secs 3600
 ```
 
-Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
+Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. Beside answering wrappers it runs store GC every 10 minutes and [prunes the configured roots](#pruning-on-a-schedule). It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
 
 The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`.
 
