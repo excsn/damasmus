@@ -220,7 +220,9 @@ mod pruning {
       gc_every: Duration::from_secs(600),
       prune: Some(PruneSchedule {
         roots: vec![root.join("roots")],
-        older_than: Duration::from_secs(14 * 24 * 3600),
+        keep_builds: 8,
+        fallback: Duration::from_secs(14 * 24 * 3600),
+        max_size: None,
         every,
         check_every: Duration::from_millis(50),
       }),

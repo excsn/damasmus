@@ -73,16 +73,22 @@ enum Command {
   /// Undo install: restore the previous rustc-wrapper and remove the supervised server.
   Uninstall,
   /// Remove what no recent build used: incremental state of crates not rebuilt lately, units
-  /// nothing compiled lately needs and object files no debug map names.
+  /// recent builds do not need and object files no debug map names.
   Prune {
     /// Directories to search. Defaults to `roots` from the config and the target dirs builds
     /// have run in, or the current directory when there are none of either.
     roots: Vec<PathBuf>,
     #[arg(long)]
     dry_run: bool,
-    /// How many days count as recent. Overrides the config.
+    /// Keep what the last this many builds in each target dir compiled. Overrides the config.
     #[arg(long)]
-    older_than_days: Option<u64>,
+    keep_builds: Option<usize>,
+    /// How many days count as recent where a target dir has fewer recorded builds. Overrides the config.
+    #[arg(long)]
+    fallback_days: Option<u64>,
+    /// Cap each target dir at this many GiB, 0 for no cap. Overrides the config.
+    #[arg(long)]
+    max_size_gib: Option<u64>,
   },
 }
 
@@ -297,7 +303,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         gc_every: Duration::from_secs(600),
         prune: config.prune_every().map(|every| damasmus::server::PruneSchedule {
           roots: config.roots(),
-          older_than: config.prune_older_than(),
+          keep_builds: config.prune_keep_builds(),
+          fallback: config.prune_fallback(),
+          max_size: config.prune_max_size(),
           every,
           check_every: Duration::from_secs(60),
         }),
@@ -450,33 +458,54 @@ async fn run(cli: Cli) -> Result<(), String> {
     Command::Prune {
       roots: given,
       dry_run,
-      older_than_days,
+      keep_builds,
+      fallback_days,
+      max_size_gib,
     } => {
-      let older_than = older_than_days.map_or_else(|| config.prune_older_than(), |d| Duration::from_secs(d * 24 * 3600));
+      let fallback = fallback_days.map_or_else(|| config.prune_fallback(), |d| Duration::from_secs(d.saturating_mul(24 * 3600)));
+      let max_size = match max_size_gib {
+        Some(0) => None,
+        Some(gib) => Some(gib.saturating_mul(1 << 30)),
+        None => config.prune_max_size(),
+      };
       let options = damasmus::prune::PruneOptions {
         roots: roots_or_recorded(given, &config)?,
         threads,
-        older_than,
+        keep_builds: keep_builds.unwrap_or_else(|| config.prune_keep_builds()).max(1),
+        fallback,
+        max_size,
         dry_run,
       };
       let r = damasmus::prune::prune(&options).await.map_err(|e| e.to_string())?;
       let verb = if dry_run { "Would remove" } else { "Removed" };
       println!(
-        "{verb} {} incremental units not rebuilt in {} days, {}",
-        r.removed_units,
-        older_than.as_secs() / 86_400,
-        human(r.removed_bytes)
+        "Judged {} target dirs by their last {} builds and {} with no recorded build by {} days",
+        r.by_builds_targets,
+        options.keep_builds,
+        r.by_days_targets,
+        fallback.as_secs() / 86_400
       );
+      println!("{verb} {} incremental units not rebuilt recently, {}", r.removed_units, human(r.removed_bytes));
       println!("Kept {} units", r.kept_units);
-      println!(
-        "{verb} {} replaced or orphaned units no compile in {} days needed, {}",
-        r.removed_artifact_units,
-        older_than.as_secs() / 86_400,
-        human(r.removed_artifact_bytes)
-      );
+      println!("{verb} {} units, {}", r.removed_artifact_units, human(r.removed_artifact_bytes));
+      for (rule, what) in [
+        (damasmus::prune::Rule::Toolchain, "built by a toolchain no recent build used"),
+        (damasmus::prune::Rule::Unlisted, "from crate versions no recorded Cargo.lock lists"),
+        (damasmus::prune::Rule::Replaced, "replaced by a later compile"),
+        (damasmus::prune::Rule::Orphaned, "registry or git crates nothing depends on any more"),
+        (damasmus::prune::Rule::SizeCap, "only older builds used, to stay under the size cap"),
+      ] {
+        let (units, bytes) = r.rule(rule);
+        if units > 0 {
+          println!("  {units} {what}, {}", human(bytes));
+        }
+      }
       println!("{verb} {} object files no debug map names, {}", r.removed_objects, human(r.removed_object_bytes));
       if r.removed_shadow_links > 0 {
         println!("{verb} {} leftover links in .damasmus, {}", r.removed_shadow_links, human(r.removed_shadow_bytes));
+      }
+      if r.over_cap_targets > 0 {
+        println!("Still over the size cap: {} target dirs", r.over_cap_targets);
       }
       if r.busy_targets > 0 || r.unsettled_targets > 0 {
         println!(

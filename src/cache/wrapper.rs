@@ -143,6 +143,24 @@ impl Context {
   }
 }
 
+/// Records in the target dir what prune judges its builds by. A compile is of a unit the
+/// target dir does not have yet when its dep-info is not in the out-dir: rustc writes it on
+/// every compile Cargo runs and a unit's hash is in its name. The lock is recorded for a
+/// package of the workspace's own, which Cargo marks with `CARGO_PRIMARY_PACKAGE`. Failures
+/// are ignored, since the build must not depend on them.
+fn record_build(target: &Path, out_dir: &Path, inv: &Invocation) {
+  if inv.crate_name.is_some() && inv.emit.iter().any(|e| e == "dep-info") && !out_dir.join(format!("{}.d", inv.stem())).exists() {
+    // SAFETY: getppid has no preconditions.
+    let cargo_pid = unsafe { libc::getppid() } as u32;
+    let _ = crate::builds::record_new_unit(target, cargo_pid, std::time::SystemTime::now());
+  }
+  if std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+    && let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR")
+  {
+    let _ = crate::builds::record_lock(target, Path::new(&manifest_dir));
+  }
+}
+
 /// Runs one wrapped rustc invocation and returns the exit code to leave with.
 pub fn run(args: Vec<OsString>) -> i32 {
   let rustc = &args[1];
@@ -163,6 +181,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
       .map(|arg| arg.value.to_string_lossy().into_owned());
     if let Some(target) = crate::targets::target_dir(out_dir, triple.as_deref()) {
       crate::targets::record(&ctx.state_dir, &target);
+      record_build(&target, out_dir, &inv);
     }
   }
   let crate_name = inv.crate_name.clone().unwrap_or_else(|| "-".to_string());

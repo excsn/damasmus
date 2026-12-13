@@ -196,7 +196,9 @@ async fn prune_removes_incremental_units_older_than_the_limit() {
   let opts = PruneOptions {
     roots: vec![dir.path().to_path_buf()],
     threads: 2,
-    older_than: Duration::from_secs(14 * 24 * 3600),
+    keep_builds: 8,
+    fallback: Duration::from_secs(14 * 24 * 3600),
+    max_size: None,
     dry_run: true,
   };
   let planned = prune(&opts).await.unwrap();

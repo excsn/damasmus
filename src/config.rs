@@ -14,7 +14,9 @@ use std::time::Duration;
 /// dedup:
 ///   minAgeSecs: 600
 /// prune:
-///   olderThanDays: 14
+///   keepBuilds: 8
+///   fallbackDays: 14
+///   maxSizeGib: 0
 ///   everyMins: 60
 /// cache:
 ///   storeDir: ~/Library/Caches/damasmus/store
@@ -40,7 +42,13 @@ pub struct DedupConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PruneConfig {
-  pub older_than_days: u64,
+  /// The last this many builds in a target dir keep what they compiled and what that needs.
+  pub keep_builds: usize,
+  /// How many days count as recent where a target dir has fewer recorded builds than
+  /// `keepBuilds`.
+  pub fallback_days: u64,
+  /// A target dir above this size loses what its oldest builds compiled. 0 is no cap.
+  pub max_size_gib: u64,
   /// The server prunes the target dirs builds ran in and those under `roots` once this many
   /// minutes have passed since it last did. 0 turns that off.
   pub every_mins: u64,
@@ -69,7 +77,9 @@ impl Default for DedupConfig {
 impl Default for PruneConfig {
   fn default() -> Self {
     Self {
-      older_than_days: 14,
+      keep_builds: 8,
+      fallback_days: 14,
+      max_size_gib: 0,
       every_mins: 60,
     }
   }
@@ -159,8 +169,18 @@ impl Config {
     Duration::from_secs(self.dedup.min_age_secs)
   }
 
-  pub fn prune_older_than(&self) -> Duration {
-    Duration::from_secs(self.prune.older_than_days * 24 * 3600)
+  pub fn prune_fallback(&self) -> Duration {
+    Duration::from_secs(self.prune.fallback_days.saturating_mul(24 * 3600))
+  }
+
+  /// At least one build is always kept.
+  pub fn prune_keep_builds(&self) -> usize {
+    self.prune.keep_builds.max(1)
+  }
+
+  /// The size cap of a target dir in bytes. `None` when `prune.maxSizeGib` is 0.
+  pub fn prune_max_size(&self) -> Option<u64> {
+    (self.prune.max_size_gib > 0).then(|| self.prune.max_size_gib.saturating_mul(1 << 30))
   }
 
   /// How often the server prunes target dirs. `None` when `prune.everyMins` is 0.
@@ -194,11 +214,13 @@ mod tests {
   fn a_partial_config_file_keeps_the_other_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.yaml");
-    std::fs::write(&path, "roots: [\"/r1\", \"~/r2\"]\nprune:\n  olderThanDays: 3\n").unwrap();
+    std::fs::write(&path, "roots: [\"/r1\", \"~/r2\"]\nprune:\n  fallbackDays: 3\n").unwrap();
     let (store, _mgr) = c5store::create_c5store(vec![path], None).unwrap();
     let config: Config = store.get_into_struct("").unwrap();
     assert_eq!(config.roots(), vec![PathBuf::from("/r1"), home().join("r2")]);
-    assert_eq!(config.prune.older_than_days, 3);
+    assert_eq!(config.prune.fallback_days, 3);
+    assert_eq!(config.prune.keep_builds, 8);
+    assert_eq!(config.prune_max_size(), None);
     assert_eq!(config.dedup.min_age_secs, 600);
     assert_eq!(config.cache.budget_gib, 50);
   }
@@ -214,13 +236,15 @@ mod tests {
   #[test]
   fn every_key_is_camel_case() {
     let config = read(
-      "roots: [/r]\nthreads: 3\nstateDir: /s\ndedup:\n  minAgeSecs: 5\nprune:\n  olderThanDays: 3\n  everyMins: 15\ncache:\n  storeDir: /c\n  budgetGib: 7\n  keyEnv: [DATABASE_URL]\n  keyPaths: [schema]\n  compressAfterHours: 2\n",
+      "roots: [/r]\nthreads: 3\nstateDir: /s\ndedup:\n  minAgeSecs: 5\nprune:\n  keepBuilds: 4\n  fallbackDays: 3\n  maxSizeGib: 20\n  everyMins: 15\ncache:\n  storeDir: /c\n  budgetGib: 7\n  keyEnv: [DATABASE_URL]\n  keyPaths: [schema]\n  compressAfterHours: 2\n",
     )
     .unwrap();
     assert_eq!(config.threads, Some(3));
     assert_eq!(config.state_dir.as_deref(), Some("/s"));
     assert_eq!(config.dedup.min_age_secs, 5);
-    assert_eq!(config.prune.older_than_days, 3);
+    assert_eq!(config.prune.keep_builds, 4);
+    assert_eq!(config.prune.fallback_days, 3);
+    assert_eq!(config.prune_max_size(), Some(20 << 30));
     assert_eq!(config.prune_every(), Some(Duration::from_secs(15 * 60)));
     assert_eq!(config.cache.store_dir.as_deref(), Some("/c"));
     assert_eq!(config.cache.budget_gib, 7);
@@ -237,7 +261,7 @@ mod tests {
 
   #[test]
   fn a_key_the_config_does_not_have_is_an_error() {
-    for text in ["state_dir: /s\n", "dedup:\n  min_age_secs: 5\n", "cache:\n  budgetGb: 7\n", "rots: [/r]\n"] {
+    for text in ["prune:\n  olderThanDays: 3\n", "state_dir: /s\n", "dedup:\n  min_age_secs: 5\n", "cache:\n  budgetGb: 7\n", "rots: [/r]\n"] {
       assert!(read(text).is_err(), "{text:?} was read without complaint");
     }
   }

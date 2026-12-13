@@ -34,8 +34,12 @@ pub struct ServerOptions {
 #[derive(Debug, Clone)]
 pub struct PruneSchedule {
   pub roots: Vec<PathBuf>,
-  /// What [`crate::prune::PruneOptions::older_than`] is for these prunes.
-  pub older_than: Duration,
+  /// [`crate::prune::PruneOptions::keep_builds`] for these prunes.
+  pub keep_builds: usize,
+  /// [`crate::prune::PruneOptions::fallback`] for these prunes.
+  pub fallback: Duration,
+  /// [`crate::prune::PruneOptions::max_size`] for these prunes.
+  pub max_size: Option<u64>,
   /// A prune runs once this long has passed since the last one. The last one may have been
   /// run by an earlier server on the same state dir.
   pub every: Duration,
@@ -67,7 +71,9 @@ async fn scheduled_prune(state_dir: PathBuf, schedule: PruneSchedule, threads: u
   let options = crate::prune::PruneOptions {
     roots,
     threads,
-    older_than: schedule.older_than,
+    keep_builds: schedule.keep_builds,
+    fallback: schedule.fallback,
+    max_size: schedule.max_size,
     dry_run: false,
   };
   // A prune reads and removes files for seconds, so it runs off the threads that answer wrappers.
@@ -289,6 +295,12 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
               tracing::info!(
                 incremental = report.removed_units,
                 units = report.removed_artifact_units,
+                toolchain = report.rule(crate::prune::Rule::Toolchain).0,
+                unlisted = report.rule(crate::prune::Rule::Unlisted).0,
+                replaced = report.rule(crate::prune::Rule::Replaced).0,
+                orphaned = report.rule(crate::prune::Rule::Orphaned).0,
+                size_cap = report.rule(crate::prune::Rule::SizeCap).0,
+                over_cap = report.over_cap_targets,
                 objects = report.removed_objects,
                 shadow_links = report.removed_shadow_links,
                 bytes = freed,

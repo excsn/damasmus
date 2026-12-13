@@ -7,6 +7,7 @@
 //! [`prune::prune`] removes what no recent build used: stale incremental compilation state,
 //! units nothing compiled lately needs and object files no debug map names.
 
+pub mod builds;
 pub mod cache;
 pub mod clone;
 pub mod config;

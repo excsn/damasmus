@@ -19,6 +19,8 @@ pub struct Unit {
   pub dir: PathBuf,
   /// The newest modification time among the unit's records: when Cargo last ran its compile.
   pub compiled: SystemTime,
+  /// Cargo's hash of the version of the rustc that compiled it. `None` when no record says.
+  pub rustc: Option<u64>,
   /// Each dependency as its records hold it.
   deps: Vec<Dep>,
   /// The unit's records by name, `<kind>-<target>` each: `lib-serde`, `test-lib-serde`,
@@ -74,13 +76,15 @@ fn invalid(path: &Path, what: &str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidData, format!("{}: {what}", path.display()))
 }
 
-/// The dependencies in a `.json` record, one per entry of `deps`. An entry holds the package
-/// id, the name, whether it is public and the fingerprint. The fingerprint is kept as Cargo
-/// writes one to its own file: the bytes of the number in little-endian order as hex.
-fn dependencies(path: &Path) -> io::Result<Vec<Dep>> {
+/// The toolchain hash and the dependencies in a `.json` record, one per entry of `deps`. An
+/// entry holds the package id, the name, whether it is public and the fingerprint. The
+/// fingerprint is kept as Cargo writes one to its own file: the bytes of the number in
+/// little-endian order as hex.
+fn read_record(path: &Path) -> io::Result<(Option<u64>, Vec<Dep>)> {
   let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(|e| invalid(path, &e.to_string()))?;
+  let rustc = record.get("rustc").and_then(|r| r.as_u64());
   let deps = record.get("deps").and_then(|d| d.as_array()).ok_or_else(|| invalid(path, "no deps list"))?;
-  deps
+  let deps = deps
     .iter()
     .map(|dep| {
       let fingerprint = dep.get(3).and_then(|f| f.as_u64()).ok_or_else(|| invalid(path, "a dependency without a fingerprint"))?;
@@ -92,7 +96,8 @@ fn dependencies(path: &Path) -> io::Result<Vec<Dep>> {
         package_id,
       })
     })
-    .collect()
+    .collect::<io::Result<Vec<Dep>>>()?;
+  Ok((rustc, deps))
 }
 
 impl Units {
@@ -111,6 +116,7 @@ impl Units {
         let mut unit = Unit {
           dir: unit_dir.path(),
           compiled: SystemTime::UNIX_EPOCH,
+          rustc: None,
           deps: Vec::new(),
           records: Vec::new(),
         };
@@ -122,7 +128,9 @@ impl Units {
           let name = record.file_name();
           let name = name.to_string_lossy();
           if let Some(record) = name.strip_suffix(".json") {
-            unit.deps.extend(dependencies(&path)?);
+            let (rustc, deps) = read_record(&path)?;
+            unit.rustc = unit.rustc.or(rustc);
+            unit.deps.extend(deps);
             unit.records.push(record.to_string());
           } else if path.with_added_extension("json").is_file() {
             let fingerprint = std::fs::read_to_string(&path)?;
@@ -215,6 +223,44 @@ impl Units {
     (0..self.units.len())
       .filter(|&i| self.units[i].records.iter().any(|record| endings.iter().any(|ending| record.ends_with(ending))))
       .collect()
+  }
+
+  /// The units built by a toolchain no unit compiled at or after `since` was built by, when
+  /// another toolchain compiled a unit after the last of them. A unit whose records name no
+  /// toolchain is never among them.
+  pub fn old_toolchain(&self, since: SystemTime) -> HashSet<usize> {
+    let mut newest: HashMap<u64, SystemTime> = HashMap::new();
+    for unit in &self.units {
+      if let Some(rustc) = unit.rustc {
+        let at = newest.entry(rustc).or_insert(unit.compiled);
+        *at = (*at).max(unit.compiled);
+      }
+    }
+    let Some(&latest) = newest.values().max() else { return HashSet::new() };
+    (0..self.units.len())
+      .filter(|&i| self.units[i].rustc.and_then(|rustc| newest.get(&rustc)).is_some_and(|&last| last < since && last < latest))
+      .collect()
+  }
+
+  /// `seeds` and every unit that depends on one of them, directly or through others. Only a
+  /// dependency named by a fingerprint its unit still has counts.
+  pub fn with_dependents(&self, seeds: &HashSet<usize>) -> HashSet<usize> {
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, unit) in self.units.iter().enumerate() {
+      for dep in &unit.deps {
+        if let Some(&found) = self.by_fingerprint.get(&dep.fingerprint) {
+          dependents.entry(found).or_default().push(index);
+        }
+      }
+    }
+    let mut all = HashSet::new();
+    let mut pending: Vec<usize> = seeds.iter().copied().collect();
+    while let Some(index) = pending.pop() {
+      if all.insert(index) {
+        pending.extend(dependents.get(&index).into_iter().flatten());
+      }
+    }
+    all
   }
 
   /// The units a later compile replaced, by index into [`Units::all`]: another unit in the
@@ -419,6 +465,49 @@ mod tests {
 
     let units = Units::read(&[host, cross]).unwrap();
     assert_eq!(dirs(&units, &units.replaced()), ["mid-eeeeeeeeeeeeeeee"]);
+  }
+
+  fn write_built_by(profile: &Path, dir: &str, record: &str, rustc: u64, fingerprint: u64, deps: &[u64], age: Duration) {
+    let unit = profile.join(".fingerprint").join(dir);
+    std::fs::create_dir_all(&unit).unwrap();
+    let deps: Vec<String> = deps.iter().map(|d| format!("[{d},\"dep\",false,{d}]")).collect();
+    let files = [unit.join(format!("{record}.json")), unit.join(record)];
+    std::fs::write(&files[0], format!("{{\"rustc\":{rustc},\"deps\":[{}],\"local\":[]}}", deps.join(","))).unwrap();
+    std::fs::write(&files[1], fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap();
+    let when = SystemTime::now() - age;
+    for file in files {
+      std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+    }
+  }
+
+  #[test]
+  fn a_toolchain_is_old_when_another_compiled_after_it_and_it_compiled_nothing_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("debug");
+    write_built_by(&profile, "a-aaaaaaaaaaaaaaaa", "lib-a", 1, 10, &[], 30 * DAY);
+    write_built_by(&profile, "b-bbbbbbbbbbbbbbbb", "lib-b", 1, 20, &[], 20 * DAY);
+    write_built_by(&profile, "a-cccccccccccccccc", "lib-a", 2, 30, &[], 3 * DAY);
+    write_built_by(&profile, "a-dddddddddddddddd", "lib-a", 3, 40, &[], 2 * DAY);
+    write_built_by(&profile, "a-eeeeeeeeeeeeeeee", "lib-a", 4, 50, &[], Duration::ZERO);
+
+    let units = Units::read(&[profile]).unwrap();
+    assert_eq!(dirs(&units, &units.old_toolchain(SystemTime::now() - 14 * DAY)), ["a-aaaaaaaaaaaaaaaa", "b-bbbbbbbbbbbbbbbb"]);
+    assert_eq!(dirs(&units, &units.old_toolchain(SystemTime::now() - DAY)), ["a-aaaaaaaaaaaaaaaa", "a-cccccccccccccccc", "a-dddddddddddddddd", "b-bbbbbbbbbbbbbbbb"]);
+    assert_eq!(dirs(&units, &units.old_toolchain(SystemTime::now() + DAY)), ["a-aaaaaaaaaaaaaaaa", "a-cccccccccccccccc", "a-dddddddddddddddd", "b-bbbbbbbbbbbbbbbb"], "the newest toolchain is never old");
+  }
+
+  #[test]
+  fn what_depends_on_a_unit_is_found_through_every_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("debug");
+    write_unit(&profile, "base-aaaaaaaaaaaaaaaa", 10, &[], Duration::ZERO);
+    write_unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[10], Duration::ZERO);
+    write_unit(&profile, "top-cccccccccccccccc", 30, &[20], Duration::ZERO);
+    write_unit(&profile, "other-dddddddddddddddd", 40, &[], Duration::ZERO);
+
+    let units = Units::read(&[profile]).unwrap();
+    let base = units.all().iter().position(|u| u.dir.ends_with("base-aaaaaaaaaaaaaaaa")).unwrap();
+    assert_eq!(dirs(&units, &units.with_dependents(&HashSet::from([base]))), ["base-aaaaaaaaaaaaaaaa", "mid-bbbbbbbbbbbbbbbb", "top-cccccccccccccccc"]);
   }
 
   #[test]

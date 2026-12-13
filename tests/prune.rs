@@ -1,7 +1,7 @@
-use damasmus::prune::{PruneOptions, prune};
+use damasmus::prune::{PruneOptions, Rule, prune};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 const DAY: u64 = 24 * 3600;
@@ -21,7 +21,9 @@ fn options(root: &Path) -> PruneOptions {
   PruneOptions {
     roots: vec![root.to_path_buf()],
     threads: 2,
-    older_than: Duration::from_secs(14 * DAY),
+    keep_builds: 8,
+    fallback: Duration::from_secs(14 * DAY),
+    max_size: None,
     dry_run: false,
   }
 }
@@ -230,6 +232,166 @@ async fn units_are_left_alone_while_the_last_build_stopped_halfway() {
   assert_eq!(present(&b, &STALE), [true; 7], "leaf names a fingerprint of mid that no unit has, so what leaf needs is not known");
 }
 
+const HOUR: u64 = 3600;
+
+/// Records builds in a target dir as the wrapper does, one started each given number of
+/// seconds ago.
+fn builds(target: &Path, ago: &[u64]) {
+  let lines: String = ago
+    .iter()
+    .enumerate()
+    .map(|(pid, seconds)| {
+      let started = (SystemTime::now() - Duration::from_secs(*seconds)).duration_since(UNIX_EPOCH).unwrap();
+      format!("{} {}\n", pid + 1, started.as_nanos())
+    })
+    .collect();
+  write(&target.join(".damasmus/builds"), lines.as_bytes());
+}
+
+/// A target dir at `<root>/p/target` with one profile dir.
+fn target_dir(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+  let target = root.join("p/target");
+  write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+  let profile = target.join("debug");
+  (target, profile)
+}
+
+fn exists(profile: &Path, unit: &str) -> bool {
+  profile.join(".fingerprint").join(unit).exists()
+}
+
+#[tokio::test]
+async fn a_replaced_unit_goes_once_enough_builds_followed_however_recent_it_is() {
+  let dir = tempfile::tempdir().unwrap();
+  let (target, profile) = target_dir(dir.path());
+  unit(&profile, "leaf-aaaaaaaaaaaaaaaa", 10, &[20], 0);
+  unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[], HOUR);
+  unit(&profile, "mid-eeeeeeeeeeeeeeee", 50, &[], 5 * HOUR);
+  builds(&target, &[6 * HOUR, 4 * HOUR, 3 * HOUR, 2 * HOUR]);
+
+  let more_than_recorded = prune(&PruneOptions { keep_builds: 5, ..options(dir.path()) }).await.unwrap();
+  assert_eq!(more_than_recorded.removed_artifact_units, 0, "fewer builds recorded than kept: days decide {more_than_recorded:?}");
+  assert!(exists(&profile, "mid-eeeeeeeeeeeeeeee"));
+
+  let done = prune(&PruneOptions { keep_builds: 3, ..options(dir.path()) }).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert_eq!(done.rule(Rule::Replaced).0, 1, "{done:?}");
+  assert_eq!(done.by_builds_targets, 1, "{done:?}");
+  assert!(!exists(&profile, "mid-eeeeeeeeeeeeeeee"), "compiled five hours ago, before the third newest build");
+  assert!(exists(&profile, "mid-bbbbbbbbbbbbbbbb") && exists(&profile, "leaf-aaaaaaaaaaaaaaaa"));
+}
+
+#[tokio::test]
+async fn an_idle_project_keeps_what_its_last_builds_compiled_past_the_fallback() {
+  let dir = tempfile::tempdir().unwrap();
+  let (target, profile) = target_dir(dir.path());
+  unit(&profile, "leaf-aaaaaaaaaaaaaaaa", 10, &[20], 40 * DAY);
+  unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[], 41 * DAY);
+  unit(&profile, "mid-eeeeeeeeeeeeeeee", 50, &[], 48 * DAY);
+  unit(&profile, "mid-1111111111111111", 51, &[], 55 * DAY);
+  let old_incremental = profile.join("incremental/mid-1a2b3c/s-1/dep-graph.bin");
+  write(&old_incremental, &[1u8; 100]);
+  age(&old_incremental, 45 * DAY);
+  builds(&target, &[60 * DAY, 50 * DAY, 45 * DAY, 40 * DAY]);
+
+  let done = prune(&PruneOptions { keep_builds: 3, ..options(dir.path()) }).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert!(exists(&profile, "mid-eeeeeeeeeeeeeeee"), "compiled after the third newest build, though 48 days ago: {done:?}");
+  assert!(old_incremental.exists(), "touched after the third newest build");
+  assert!(!exists(&profile, "mid-1111111111111111"), "compiled before it and replaced");
+  assert_eq!(done.rule(Rule::Replaced).0, 1);
+}
+
+#[tokio::test]
+async fn before_its_first_recorded_build_a_target_dir_is_judged_by_days() {
+  let dir = tempfile::tempdir().unwrap();
+  let (target, profile) = target_dir(dir.path());
+  unit(&profile, "leaf-aaaaaaaaaaaaaaaa", 10, &[20], 0);
+  unit(&profile, "mid-bbbbbbbbbbbbbbbb", 20, &[], 0);
+  unit(&profile, "mid-eeeeeeeeeeeeeeee", 50, &[], 10 * DAY);
+  unit(&profile, "mid-1111111111111111", 51, &[], 20 * DAY);
+  builds(&target, &[2 * DAY, HOUR]);
+
+  let done = prune(&options(dir.path())).await.unwrap();
+  assert!(exists(&profile, "mid-eeeeeeeeeeeeeeee"), "within the 14 days: {done:?}");
+  assert!(!exists(&profile, "mid-1111111111111111"), "older than the 14 days and replaced");
+}
+
+/// Writes a unit's records naming the toolchain that built it.
+fn toolchain_unit(profile: &Path, dir: &str, record: &str, rustc: u64, fingerprint: u64, deps: &[u64], age_seconds: u64) {
+  let records = profile.join(".fingerprint").join(dir);
+  let deps: Vec<String> = deps.iter().map(|d| format!("[{d},\"dep\",false,{d}]")).collect();
+  let json = records.join(format!("{record}.json"));
+  write(&json, format!("{{\"rustc\":{rustc},\"deps\":[{}],\"local\":[]}}", deps.join(",")).as_bytes());
+  age(&json, age_seconds);
+  let hex: String = fingerprint.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+  write(&records.join(record), hex.as_bytes());
+  age(&records.join(record), age_seconds);
+}
+
+#[tokio::test]
+async fn units_of_a_toolchain_no_recent_build_used_go() {
+  let dir = tempfile::tempdir().unwrap();
+  let (_, profile) = target_dir(dir.path());
+  let (old, new) = (17329007180185699724, 9102030405060708090);
+  toolchain_unit(&profile, "app-aaaaaaaaaaaaaaaa", "lib-app", new, 10, &[], 0);
+  toolchain_unit(&profile, "tool-bbbbbbbbbbbbbbbb", "lib-tool", new, 20, &[], 5 * DAY);
+  toolchain_unit(&profile, "tool-1111111111111111", "test-lib-tool", old, 30, &[40], 30 * DAY);
+  toolchain_unit(&profile, "base-2222222222222222", "lib-base", old, 40, &[], 30 * DAY);
+  write(&profile.join("deps/tool-1111111111111111"), &[5u8; 700]);
+
+  let done = prune(&options(dir.path())).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert_eq!(done.rule(Rule::Toolchain).0, 2, "{done:?}");
+  assert!(done.rule(Rule::Toolchain).1 >= 700, "{done:?}");
+  assert!(!exists(&profile, "tool-1111111111111111") && !profile.join("deps/tool-1111111111111111").exists());
+  assert!(!exists(&profile, "base-2222222222222222"));
+  assert!(exists(&profile, "tool-bbbbbbbbbbbbbbbb") && exists(&profile, "app-aaaaaaaaaaaaaaaa"));
+}
+
+#[tokio::test]
+async fn two_toolchains_that_both_built_recently_keep_their_units() {
+  let dir = tempfile::tempdir().unwrap();
+  let (_, profile) = target_dir(dir.path());
+  toolchain_unit(&profile, "app-aaaaaaaaaaaaaaaa", "lib-app", 1, 10, &[], 0);
+  toolchain_unit(&profile, "app-bbbbbbbbbbbbbbbb", "test-lib-app", 2, 20, &[], 3 * DAY);
+  toolchain_unit(&profile, "app-cccccccccccccccc", "bin-app", 3, 30, &[], 30 * DAY);
+
+  let done = prune(&options(dir.path())).await.unwrap();
+  assert_eq!(done.rule(Rule::Toolchain).0, 1, "{done:?}");
+  assert!(exists(&profile, "app-bbbbbbbbbbbbbbbb"), "nightly used three days ago beside stable");
+  assert!(!exists(&profile, "app-cccccccccccccccc"));
+}
+
+#[tokio::test]
+async fn over_the_size_cap_the_oldest_builds_go_first_and_the_newest_build_keeps_what_it_needs() {
+  for (cap, gone, over) in [(7_000, vec!["old_test-1111111111111111"], 0), (100, vec!["old_test-1111111111111111", "mid_test-2222222222222222"], 1)] {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, profile) = target_dir(dir.path());
+    named_unit(&profile, "app-aaaaaaaaaaaaaaaa", "app", 10, &[("base", 40)], 0);
+    named_unit(&profile, "base-dddddddddddddddd", "base", 40, &[], 25 * HOUR);
+    named_unit(&profile, "old_test-1111111111111111", "old_test", 50, &[], 25 * HOUR);
+    named_unit(&profile, "mid_test-2222222222222222", "mid_test", 60, &[], 15 * HOUR);
+    write(&profile.join("deps/old_test-1111111111111111"), &[1u8; 4000]);
+    write(&profile.join("deps/mid_test-2222222222222222"), &[2u8; 4000]);
+    write(&profile.join("deps/libbase-dddddddddddddddd.rlib"), &[3u8; 1000]);
+    write(&profile.join("deps/app-aaaaaaaaaaaaaaaa"), &[4u8; 1000]);
+    builds(&target, &[30 * HOUR, 20 * HOUR, 10 * HOUR, HOUR]);
+
+    let done = prune(&PruneOptions { max_size: Some(cap), ..options(dir.path()) }).await.unwrap();
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    assert_eq!(done.rule(Rule::SizeCap).0, gone.len(), "cap {cap}: {done:?}");
+    assert_eq!(done.over_cap_targets, over, "cap {cap}: {done:?}");
+    for unit in &gone {
+      assert!(!exists(&profile, unit), "cap {cap}: {unit}");
+    }
+    assert!(exists(&profile, "app-aaaaaaaaaaaaaaaa") && exists(&profile, "base-dddddddddddddddd"), "cap {cap}: the newest build needs both");
+    if cap == 7_000 {
+      assert!(exists(&profile, "mid_test-2222222222222222"), "dropping the oldest build was enough");
+    }
+  }
+}
+
 mod with_cargo {
   use super::*;
   use std::path::PathBuf;
@@ -307,7 +469,9 @@ mod with_cargo {
     let report = prune(&PruneOptions {
       roots: vec![root.join("app")],
       threads: 2,
-      older_than: features_changed.elapsed().unwrap(),
+      keep_builds: 1,
+      fallback: features_changed.elapsed().unwrap(),
+      max_size: None,
       dry_run: false,
     })
     .await
@@ -389,6 +553,34 @@ mod with_cargo {
     }
   }
 
+  /// One cargo run counts once however many new units it compiles. A rebuild after an edit
+  /// compiles no new unit and counts for nothing.
+  #[test]
+  fn the_wrapper_records_each_build_that_compiled_a_new_unit_and_its_workspaces_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    text(&root.join("shared/Cargo.toml"), "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nloud = []\n");
+    text(&root.join("shared/src/lib.rs"), "pub fn word() -> &'static str { \"one\" }\n");
+    let manifest = |features: &str| {
+      format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nshared = {{ path = \"../shared\"{features} }}\n")
+    };
+    text(&root.join("app/Cargo.toml"), &manifest(""));
+    text(&root.join("app/src/main.rs"), "fn main() { println!(\"{}\", shared::word()); }\n");
+    let target = root.join("app/target");
+
+    build(&root);
+    assert_eq!(damasmus::builds::starts(&target).len(), 1);
+    assert_eq!(damasmus::builds::locks(&target), [root.join("app/Cargo.lock")]);
+
+    text(&root.join("shared/src/lib.rs"), "pub fn word() -> &'static str { \"two\" }\n");
+    build(&root);
+    assert_eq!(damasmus::builds::starts(&target).len(), 1, "an edit compiles the same units again");
+
+    text(&root.join("app/Cargo.toml"), &manifest(", features = [\"loud\"]"));
+    build(&root);
+    assert_eq!(damasmus::builds::starts(&target).len(), 2, "new features give new units");
+  }
+
   /// `app` depends on a crate from the registry, then drops it from its manifest.
   #[test]
   fn a_dependency_dropped_from_the_manifest_goes_and_the_build_stays_fresh() {
@@ -411,7 +603,7 @@ mod with_cargo {
     build_with(&root, &env);
 
     let pruned = Command::new(DAMASMUS)
-      .args(["prune", "--older-than-days", "0"])
+      .args(["prune", "--keep-builds", "1", "--fallback-days", "0"])
       .arg(root.join("app"))
       .env("CARGO_HOME", &cargo_home)
       .env("DAMASMUS_CONFIG", root.join("no-config.yaml"))
@@ -567,7 +759,10 @@ mod from_the_command_line {
 
     let done = prune(&["prune"]);
     assert!(done.status.success(), "{}", text(&done.stderr));
-    assert!(text(&done.stdout).contains("Removed 3 replaced or orphaned units"), "{}", text(&done.stdout));
+    let said = text(&done.stdout);
+    assert!(said.contains("Removed 3 units"), "{said}");
+    assert!(said.contains("1 replaced by a later compile"), "{said}");
+    assert!(said.contains("2 registry or git crates nothing depends on any more"), "{said}");
     let kept = |unit: &str| profile.join(".fingerprint").join(unit).exists();
     assert!(!kept("app-eeeeeeeeeeeeeeee"), "the build of app that a later one replaced");
     assert!(!kept("extra-cccccccccccccccc") && !profile.join("deps/libextra-cccccccccccccccc.rlib").exists(), "only the old app used extra");
@@ -575,6 +770,52 @@ mod from_the_command_line {
     assert!(kept("mid-bbbbbbbbbbbbbbbb"), "app still uses mid");
     assert!(kept("tool-9999999999999999"), "a crate of the project's own that nothing depends on is a thing someone builds");
     assert!(kept("app-aaaaaaaaaaaaaaaa"));
+  }
+
+  /// `app` moved from serde 1.0.1 to 1.0.2. `uses_old` was built on 1.0.1 and its own version
+  /// is still in the lock. Every unit was compiled within the fallback days.
+  #[test]
+  fn a_registry_crate_no_recorded_lock_lists_goes_with_what_was_built_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let cargo_home = root.join("cargo_home");
+    let (target, profile) = target_dir(&root);
+    let registry = cargo_home.join("registry/src/index.crates.io-1949cf8c6b5b557f");
+    let lock = root.join("p/Cargo.lock");
+    write(
+      &lock,
+      b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"uses_old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    write(&target.join(".damasmus/locks"), format!("{}\n", lock.display()).as_bytes());
+    builds(&target, &[10 * DAY, HOUR]);
+    named_unit(&profile, "app-aaaaaaaaaaaaaaaa", "app", 10, &[("serde", 20)], 0);
+    named_unit(&profile, "serde-bbbbbbbbbbbbbbbb", "serde", 20, &[], 2 * DAY);
+    named_unit(&profile, "serde-eeeeeeeeeeeeeeee", "serde", 21, &[], 5 * DAY);
+    named_unit(&profile, "uses_old-cccccccccccccccc", "uses_old", 30, &[("serde", 21)], 5 * DAY);
+    named_unit(&profile, "before-dddddddddddddddd", "before", 40, &[], 12 * DAY);
+    let dep_info = |unit: &str, source: &Path| {
+      write(&profile.join(format!("deps/{unit}.d")), format!("{0}/deps/lib{unit}.rmeta: {1}\n\n{1}:\n", profile.display(), source.display()).as_bytes());
+    };
+    dep_info("serde-bbbbbbbbbbbbbbbb", &registry.join("serde-1.0.2/src/lib.rs"));
+    dep_info("serde-eeeeeeeeeeeeeeee", &registry.join("serde-1.0.1/src/lib.rs"));
+    dep_info("uses_old-cccccccccccccccc", &registry.join("uses_old-1.0.0/src/lib.rs"));
+    dep_info("before-dddddddddddddddd", &registry.join("before-0.9.0/src/lib.rs"));
+
+    let done = Command::new(DAMASMUS)
+      .arg("prune")
+      .arg(&target)
+      .env("CARGO_HOME", &cargo_home)
+      .env("DAMASMUS_CONFIG", state.join("no-config.yaml"))
+      .env("DAMASMUS_STATE_DIR", &state)
+      .output()
+      .unwrap();
+    let said = text(&done.stdout);
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert!(said.contains("2 from crate versions no recorded Cargo.lock lists"), "{said}");
+    assert!(!exists(&profile, "serde-eeeeeeeeeeeeeeee") && !exists(&profile, "uses_old-cccccccccccccccc"), "{said}");
+    assert!(exists(&profile, "serde-bbbbbbbbbbbbbbbb") && exists(&profile, "app-aaaaaaaaaaaaaaaa"));
+    assert!(exists(&profile, "before-dddddddddddddddd"), "compiled before the first recorded build, so its workspace may never have been recorded");
   }
 
   #[test]
