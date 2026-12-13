@@ -413,6 +413,18 @@ RUN --mount=type=cache,target=/cache/damasmus DAMASMUS_MODE=local DAMASMUS_STORE
 
 Concurrent builds share one store safely: entries go in by atomic rename and the first writer of a key wins. An entry found without one of its outputs is replaced by the next compile of that key. When two builds need the same crate at once, one compiles it and the other waits for its entry, so it compiles once. `damasmus cache stats` counts those as hits after waiting.
 
+A build runner that stops a build after a stretch with no output can lose a long compile or the final link, since Cargo prints nothing while one crate is compiling. Set `DAMASMUS_HEARTBEAT_SECS` and the wrapper writes a line to stderr at that interval while rustc runs, for cached and uncached compiles alike. Cargo passes it through:
+
+```sh
+DAMASMUS_HEARTBEAT_SECS=30 DAMASMUS_MODE=local DAMASMUS_STORE=/cache/damasmus RUSTC_WRAPPER=damasmus cargo build --release
+```
+
+```text
+damasmus: rustc is still running for retto_agent (30s)
+```
+
+Unset, zero or unparseable means no heartbeat. Without it, an uncached compile replaces the wrapper process. With it, rustc runs as a child of the wrapper.
+
 ## Error Handling
 
 Every command exits 0 on success and 1 with `damasmus: <message>` on stderr when it cannot run. A config key DamasMus does not have and a `dedup` started while another one runs both end that way:

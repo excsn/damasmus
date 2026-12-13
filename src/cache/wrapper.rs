@@ -29,6 +29,93 @@ pub fn invoked_as_wrapper(args: &[OsString]) -> bool {
   })
 }
 
+/// Runs `program args` uncached for the crate `crate_name`. With a heartbeat set it runs as
+/// a child, so this process is still there to report it. Without one it replaces this
+/// process.
+fn pass_through(program: &OsString, args: &[OsString], crate_name: &str) -> i32 {
+  let Some(interval) = heartbeat_interval() else {
+    return exec(program, args);
+  };
+  let mut child = match Command::new(program).args(args).spawn() {
+    Ok(child) => child,
+    Err(error) => {
+      let _ = writeln!(io::stderr(), "damasmus: could not run {}: {error}", program.to_string_lossy());
+      return 1;
+    }
+  };
+  let _heartbeat = Heartbeat::start(crate_name, interval);
+  match child.wait() {
+    Ok(status) => exit_code(status),
+    Err(error) => {
+      let _ = writeln!(io::stderr(), "damasmus: could not wait for {}: {error}", program.to_string_lossy());
+      1
+    }
+  }
+}
+
+/// The exit code to leave with for a child's status. A child killed by a signal leaves with
+/// 128 plus the signal, as a shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+  use std::os::unix::process::ExitStatusExt;
+  status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// How often to report a rustc that is still running, from `DAMASMUS_HEARTBEAT_SECS`. Unset,
+/// empty, zero or unparseable means never.
+fn heartbeat_interval() -> Option<Duration> {
+  let secs: u64 = std::env::var(HEARTBEAT_SECS).ok()?.trim().parse().ok()?;
+  (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+const HEARTBEAT_SECS: &str = "DAMASMUS_HEARTBEAT_SECS";
+
+/// Writes a line to stderr each interval until dropped. A supervisor that stops a build after
+/// a stretch with no output sees a long compile or link as running. Cargo passes a line from
+/// rustc's stderr that is not JSON through as it is.
+struct Heartbeat {
+  stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+  thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Heartbeat {
+  fn start(crate_name: &str, interval: Duration) -> Self {
+    let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = stop.clone();
+    let crate_name = crate_name.to_string();
+    let started = Instant::now();
+    let thread = thread::spawn(move || {
+      let (lock, condvar) = &*signal;
+      let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+      loop {
+        let (guard, timeout) = condvar.wait_timeout(stopped, interval).unwrap_or_else(|e| e.into_inner());
+        stopped = guard;
+        if *stopped {
+          return;
+        }
+        if timeout.timed_out() {
+          let _ = writeln!(
+            io::stderr(),
+            "damasmus: rustc is still running for {crate_name} ({}s)",
+            started.elapsed().as_secs()
+          );
+        }
+      }
+    });
+    Self { stop, thread: Some(thread) }
+  }
+}
+
+impl Drop for Heartbeat {
+  fn drop(&mut self) {
+    let (lock, condvar) = &*self.stop;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    condvar.notify_all();
+    if let Some(thread) = self.thread.take() {
+      let _ = thread.join();
+    }
+  }
+}
+
 /// Replaces this process with `program args`, keeping stdio and the exit status. Only
 /// returns when the exec fails.
 fn exec(program: &OsString, args: &[OsString]) -> i32 {
@@ -61,14 +148,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
   let rustc = &args[1];
   let rustc_args = &args[2..];
   if Path::new(rustc).file_name().is_some_and(|n| n.to_string_lossy().starts_with("clippy-driver")) {
-    return exec(rustc, rustc_args);
+    return pass_through(rustc, rustc_args, "-");
   }
 
+  let inv = Invocation::parse(rustc_args);
   let ctx = match Context::from_env() {
     Ok(ctx) => ctx,
-    Err(_) => return exec(rustc, rustc_args),
+    Err(_) => return pass_through(rustc, rustc_args, inv.crate_name.as_deref().unwrap_or("-")),
   };
-  let inv = Invocation::parse(rustc_args);
   if let Some(out_dir) = inv.out_dir.as_deref() {
     let triple = super::args::split(rustc_args)
       .into_iter()
@@ -83,7 +170,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, reason);
     let mode = if super::client::local_mode() { Mode::Local } else { Mode::Server };
     telemetry::record(&ctx.state_dir, &Row::now('P', &crate_name, mode, Duration::ZERO, Phases::default()));
-    return exec(rustc, &super::shadow::route(rustc_args));
+    return pass_through(rustc, &super::shadow::route(rustc_args), &crate_name);
   }
 
   let started = Instant::now();
@@ -96,7 +183,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Ok(cwd) => cwd,
     Err(e) => {
       stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("cwd: {e}"));
-      return exec(rustc, rustc_args);
+      return pass_through(rustc, rustc_args, &crate_name);
     }
   };
   let roots = Roots {
@@ -113,7 +200,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     Err(e) => {
       stats::record(&ctx.state_dir, Event::PassThrough, &crate_name, 0, &format!("key: {e}"));
       finish('P', phases);
-      return exec(rustc, rustc_args);
+      return pass_through(rustc, rustc_args, &crate_name);
     }
   };
 
@@ -152,7 +239,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     .map(|root| super::incremental::Snapshot::take(root, &crate_name));
   let compile_started = std::time::SystemTime::now();
   let compiling = Instant::now();
-  let compiled = compile(rustc, &super::shadow::route(&compile_args));
+  let compiled = compile(rustc, &super::shadow::route(&compile_args), &crate_name);
   phases.compile = compiling.elapsed();
   let (code, stdout, stderr) = match compiled {
     Ok(result) => result,
@@ -336,7 +423,7 @@ fn tee<R: Read + Send + 'static, W: Write>(mut from: R, mut to: impl FnMut() -> 
 
 /// Runs rustc, forwarding its output as it arrives so Cargo sees each artifact notice when
 /// rustc writes it. Returns the exit code with both streams.
-fn compile(rustc: &OsString, args: &[OsString]) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn compile(rustc: &OsString, args: &[OsString], crate_name: &str) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
   let mut child = Command::new(rustc)
     .args(args)
     .stdin(Stdio::inherit())
@@ -345,7 +432,9 @@ fn compile(rustc: &OsString, args: &[OsString]) -> io::Result<(i32, Vec<u8>, Vec
     .spawn()?;
   let out = tee(child.stdout.take().expect("piped"), io::stdout);
   let err = tee(child.stderr.take().expect("piped"), io::stderr);
+  let heartbeat = heartbeat_interval().map(|interval| Heartbeat::start(crate_name, interval));
   let status = child.wait()?;
+  drop(heartbeat);
   let stdout = out.join().unwrap_or_default();
   let stderr = err.join().unwrap_or_default();
   Ok((status.code().unwrap_or(1), stdout, stderr))
