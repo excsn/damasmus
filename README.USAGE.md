@@ -12,9 +12,11 @@ How to measure, dedup and prune Cargo target dirs and how to use the rustc cache
   * [What a Swap Keeps](#what-a-swap-keeps)
   * [What a Swap Skips](#what-a-swap-skips)
 * [Pruning Target Dirs](#pruning-target-dirs)
+  * [Counting Builds](#counting-builds)
   * [Removing Incremental State](#removing-incremental-state)
   * [Removing Units Nothing Uses](#removing-units-nothing-uses)
   * [Removing Object Files](#removing-object-files)
+  * [Capping a Target Dir's Size](#capping-a-target-dirs-size)
   * [Pruning Beside a Build](#pruning-beside-a-build)
   * [Pruning on a Schedule](#pruning-on-a-schedule)
 * [Installing the Wrapper](#installing-the-wrapper)
@@ -81,7 +83,9 @@ stateDir: ~/Library/Caches/damasmus
 dedup:
   minAgeSecs: 600
 prune:
-  olderThanDays: 14
+  keepBuilds: 8
+  fallbackDays: 14
+  maxSizeGib: 0
   everyMins: 60
 cache:
   storeDir: ~/Library/Caches/damasmus/store
@@ -133,34 +137,58 @@ damasmus dedup --min-age-secs 1800
 ```sh
 damasmus prune --dry-run
 damasmus prune
-damasmus prune ~/excsn/snapfire --older-than-days 3
+damasmus prune ~/excsn/snapfire --keep-builds 3
+damasmus prune --max-size-gib 20
 ```
 
 A dry run on one target dir, 10 GiB after five hours of edits and rebuilds:
 
 ```text
-Would remove 0 incremental units not rebuilt in 14 days, 0 B
+Judged 0 target dirs by their last 8 builds and 1 with no recorded build by 14 days
+Would remove 0 incremental units not rebuilt recently, 0 B
 Kept 42 units
-Would remove 0 replaced or orphaned units no compile in 14 days needed, 0 B
+Would remove 0 units, 0 B
 Would remove 7033 object files no debug map names, 293.0 MiB
 Would remove 9435 leftover links in .damasmus, 1.6 GiB
 Errors: 0
 ```
 
-`prune` removes what no build of the last `prune.olderThanDays` (14 by default) used. With no directories it covers `roots` and every target dir a build has run in. `--older-than-days` overrides it for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
+`prune` removes what the last `prune.keepBuilds` builds (8 by default) in a target dir did not use. With no directories it covers `roots` and every target dir a build has run in. `--keep-builds`, `--fallback-days` and `--max-size-gib` override the config for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
+
+Each unit removed is counted under the rule that removed it:
+
+```text
+Removed 3 units, 2.1 MiB
+  1 replaced by a later compile, 1.0 MiB
+  2 registry or git crates nothing depends on any more, 1.1 MiB
+```
+
+### Counting Builds
+
+```sh
+cat target/.damasmus/builds
+```
+
+The wrapper keeps a record in each target dir, `.damasmus/builds`, with one line per build that compiled a unit the target dir did not have yet. A change of version, features, flags or toolchain does that. A rebuild after an edit compiles the units the target dir already has, so it adds no line. One `cargo` run adds one line however many new units it compiles.
+
+What a compile since the start of the `keepBuilds`-th newest recorded build compiled counts as recent, with everything those compiles depend on. A project left alone keeps its units however long it sits, since nothing new is recorded.
+
+A target dir with fewer recorded builds than `keepBuilds` judges what was compiled before its first recorded build by days: what is older than `prune.fallbackDays` (14 by default) is not recent. That covers a target dir built before this version was installed, one found only under `roots` and builds that do not go through the wrapper.
 
 ### Removing Incremental State
 
-An incremental unit whose newest file is older than the limit is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
+An incremental unit whose newest file is older than the start of what counts as recent is removed. Cargo recreates it on the next build of that crate, which then runs once without incremental reuse.
 
 ### Removing Units Nothing Uses
 
 A change of version, features or flags gives a unit a new hash and Cargo leaves the old unit's files where they are. A dependency dropped from a manifest leaves its units behind the same way. `prune` reads Cargo's own records in `.fingerprint/`, where each unit lists the dependencies it was compiled against.
 
-A unit goes when no compile within the limit needed it and one of these holds:
+A unit goes when one of these holds:
 
-* A later compile replaced it: the same package and target were compiled again in the same profile dir, under another hash.
-* It is a crate from Cargo home's registry or a git checkout there and no unit that stays depends on it.
+* A toolchain built it that no recent compile used. Another toolchain has compiled in the target dir since that one last did. Two toolchains that both build in one target dir keep their units while both are in use.
+* It was compiled from a registry crate version that no `Cargo.lock` recorded for the target dir lists or built on such a unit. The newest build does not need it. The wrapper records the lock of each workspace that builds a package of its own there, in `.damasmus/locks`. Only units compiled since the first recorded build are judged this way, since a workspace that has not built since then has no lock recorded.
+* No recent compile needed it and a later compile replaced it: the same package and target were compiled again in the same profile dir, under another hash.
+* No recent compile needed it, it is a crate from Cargo home's registry or a git checkout there and no unit that stays depends on it.
 
 It goes with its records, its files in `deps/` and `examples/` and its directory in `build/`.
 
@@ -183,6 +211,23 @@ ls target/debug/deps | grep -c 'rcgu.o$'
 macOS dev builds keep debug info in object files, so rustc leaves every one it writes in `deps/` and each rebuild of a crate adds a set under new names. A debugger finds the ones it needs through the debug map of the executable or dylib it is looking at. `prune` reads the debug map of every linked file in `deps/`, `examples/` and the build script dirs and removes the Mach-O object files none of them names. A library's object files are read from inside its rlib, so the loose ones all go. On Linux the object files are a different format and are left alone.
 
 The same pass removes what the shadow dir holds for no use: links to files that are gone from `deps/` and temp links.
+
+### Capping a Target Dir's Size
+
+```yaml
+prune:
+  maxSizeGib: 20
+```
+
+A target dir still above `maxSizeGib` after the other rules loses what only its oldest builds used. `prune` moves the start of what counts as recent forward one recorded build at a time and removes every unit and incremental unit no compile from there on needs, until the target dir fits. It never goes past the newest build, so what that build needs stays even when the target dir is still over the cap:
+
+```text
+Removed 12 units, 6.3 GiB
+  12 only older builds used, to stay under the size cap, 6.3 GiB
+Still over the size cap: 1 target dirs
+```
+
+Here a unit of the project's own goes too, such as a test binary the newest builds did not compile. Cargo builds it again when it is asked for. In a target dir with no recorded build each day after `fallbackDays` stands for a build. The size is the sum of file lengths, so clones from `dedup` count in full. `maxSizeGib: 0`, the default, is no cap.
 
 ### Pruning Beside a Build
 
