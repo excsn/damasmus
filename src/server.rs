@@ -257,9 +257,11 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
     .add_job_async(gc, move || {
       let store = store.clone();
       Box::pin(async move {
+        let started = Instant::now();
         match tokio::task::spawn_blocking(move || store.gc(budget, compress_after)).await {
           Ok(Ok(report)) => {
             tracing::info!(
+              ms = started.elapsed().as_millis() as u64,
               compressed = report.compressed_files,
               saved = report.compressed_saved,
               entries = report.removed_entries,
@@ -271,7 +273,14 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
             );
             true
           }
-          _ => false,
+          Ok(Err(e)) => {
+            tracing::warn!(error = %e, "store gc");
+            false
+          }
+          Err(e) => {
+            tracing::warn!(error = %e, "store gc");
+            false
+          }
         }
       })
     })
@@ -286,13 +295,16 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
       .add_job_async(check, move || {
         let (state_dir, schedule, counters) = (state_dir.clone(), schedule.clone(), Arc::clone(&counters));
         Box::pin(async move {
+          let started = Instant::now();
           match scheduled_prune(state_dir, schedule, threads).await {
             None => true,
             Some(Ok(report)) => {
+              let ms = started.elapsed().as_millis() as u64;
               let freed = report.removed_bytes + report.removed_artifact_bytes + report.removed_object_bytes + report.removed_shadow_bytes;
               counters.prunes.fetch_add(1, Ordering::Relaxed);
               counters.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
               tracing::info!(
+                ms,
                 incremental = report.removed_units,
                 units = report.removed_artifact_units,
                 toolchain = report.rule(crate::prune::Rule::Toolchain).0,
