@@ -63,7 +63,7 @@ impl Sandbox {
       .env("RUSTC_WRAPPER", DAMASMUS)
       .env("DAMASMUS_STATE_DIR", &self.state)
       .env("DAMASMUS_STORE", &self.store)
-      .env("DAMASMUS_CONFIG", self.root.join("no-config.yaml"))
+      .env("DAMASMUS_CONFIG", self.root.join("config.yaml"))
       .env("CARGO_TERM_COLOR", "never")
       .env_remove("RUSTFLAGS")
       .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -130,6 +130,18 @@ impl Sandbox {
     let said = text(&out.stdout);
     assert!(out.status.success() && said.contains("Errors: 0"), "prune {extra:?} of {}:\n{said}{}", target.display(), text(&out.stderr));
     said
+  }
+
+  /// `cargo build` from an empty target dir with `envs` set. Asserts it succeeds.
+  fn clean_build(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) {
+    let _ = std::fs::remove_dir_all(dir.join("target"));
+    let out = self.command("cargo", dir).args(args).args(["--offline", "-v"]).envs(envs.iter().copied()).output().unwrap();
+    assert!(out.status.success(), "cargo {args:?} with {envs:?}:\n{}", text(&out.stderr));
+  }
+
+  fn hits(&self) -> u64 {
+    let stats = text(&self.damasmus(&self.root, &["cache", "stats"]).stdout);
+    stats.lines().find_map(|line| line.strip_prefix("Hits: ")).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
   }
 
   fn run(&self, dir: &Path, program: &str) -> String {
@@ -607,6 +619,107 @@ fn copy_tree(from: &Path, to: &Path) {
       copy_tree(&entry.path(), &target);
     } else {
       std::fs::copy(entry.path(), &target).unwrap();
+    }
+  }
+}
+
+fn macro_workspace(s: &Sandbox) -> PathBuf {
+  s.workspace("ws", &[
+    ("Cargo.toml", manifest("app", "mac = { path = \"mac\" }", "[workspace]\nmembers = [\"mac\"]\n")),
+    ("src/lib.rs", "mac::schema!();\n".into()),
+    ("src/main.rs", "fn main() { println!(\"{}\", app::schema()); }\n".into()),
+    ("mac/Cargo.toml", manifest("mac", "", "[lib]\nproc-macro = true\n")),
+    (
+      "mac/src/lib.rs",
+      concat!(
+        "use proc_macro::TokenStream;\n",
+        "#[proc_macro]\n",
+        "pub fn schema(_: TokenStream) -> TokenStream {\n",
+        "  let url = std::env::var(\"DATABASE_URL\").unwrap_or_default();\n",
+        "  let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n",
+        "  let query = std::fs::read_to_string(format!(\"{dir}/.sqlx/query.json\")).unwrap_or_default();\n",
+        "  format!(\"pub fn schema() -> &'static str {{ {:?} }}\", format!(\"{url}|{}\", query.trim())).parse().unwrap()\n",
+        "}\n",
+      )
+      .into(),
+    ),
+    (".sqlx/query.json", "q1".into()),
+  ])
+}
+
+#[test]
+fn an_env_var_named_in_key_env_changes_the_key_of_a_proc_macro_that_reads_it() {
+  let s = Sandbox::new();
+  let ws = macro_workspace(&s);
+  s.clean_build(&ws, &["build"], &[("DATABASE_URL", "one")]);
+  assert_eq!(s.run(&ws, "app"), "one|q1");
+  s.clean_build(&ws, &["build"], &[("DATABASE_URL", "two")]);
+  assert_eq!(s.run(&ws, "app"), "one|q1", "an undeclared variable is not in the key, so the stored compile is served");
+
+  write(&s.root.join("config.yaml"), "cache:\n  keyEnv: [DATABASE_URL]\n");
+  s.clean_build(&ws, &["build"], &[("DATABASE_URL", "two")]);
+  assert_eq!(s.run(&ws, "app"), "two|q1");
+  s.clean_build(&ws, &["build"], &[("DATABASE_URL", "one")]);
+  assert_eq!(s.run(&ws, "app"), "one|q1");
+  let hits = s.hits();
+  s.clean_build(&ws, &["build"], &[("DATABASE_URL", "two")]);
+  assert_eq!(s.run(&ws, "app"), "two|q1");
+  assert!(s.hits() > hits, "the second build with DATABASE_URL=two comes from the store");
+}
+
+#[test]
+fn a_file_under_a_path_named_in_key_paths_changes_the_key_of_a_proc_macro_that_reads_it() {
+  let s = Sandbox::new();
+  let ws = macro_workspace(&s);
+  let paths = [("DAMASMUS_KEY_PATHS", ".sqlx")];
+  s.clean_build(&ws, &["build"], &paths);
+  assert_eq!(s.run(&ws, "app"), "|q1");
+  write(&ws.join(".sqlx/query.json"), "q2");
+  s.clean_build(&ws, &["build"], &paths);
+  assert_eq!(s.run(&ws, "app"), "|q2");
+  write(&ws.join(".sqlx/added.json"), "new file");
+  write(&ws.join(".sqlx/query.json"), "q1");
+  s.clean_build(&ws, &["build"], &paths);
+  assert_eq!(s.run(&ws, "app"), "|q1");
+  std::fs::remove_file(ws.join(".sqlx/added.json")).unwrap();
+  let hits = s.hits();
+  s.clean_build(&ws, &["build"], &paths);
+  assert_eq!(s.run(&ws, "app"), "|q1");
+  assert!(s.hits() > hits, "the first .sqlx contents come back from the store");
+  std::fs::remove_dir_all(ws.join(".sqlx")).unwrap();
+  s.clean_build(&ws, &["build"], &paths);
+  assert_eq!(s.run(&ws, "app"), "|", "a declared path that is gone is part of the key too");
+}
+
+#[test]
+fn flags_and_profile_settings_never_get_a_compile_made_under_other_ones() {
+  let s = Sandbox::new();
+  let ws = s.workspace("ws", &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n".into()),
+    ("app/Cargo.toml", manifest("app", "lib = { path = \"../lib\" }", "")),
+    ("app/src/main.rs", "fn main() { println!(\"{}\", lib::describe()); }\n".into()),
+    ("lib/Cargo.toml", manifest("lib", "", "[lints.rust]\nunexpected_cfgs = \"allow\"\n")),
+    ("lib/src/lib.rs", "pub fn describe() -> String { format!(\"{} {}\", cfg!(debug_assertions), cfg!(flavor = \"x\")) }\n".into()),
+  ]);
+  let cases: [(&str, &[&str], &[(&str, &str)], &str); 7] = [
+    ("default", &["build"], &[], "true false"),
+    ("a --cfg in RUSTFLAGS", &["build"], &[("RUSTFLAGS", "--cfg flavor=\"x\"")], "true true"),
+    ("debug assertions off", &["build"], &[("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "false")], "false false"),
+    ("incremental off", &["build"], &[("CARGO_INCREMENTAL", "0")], "true false"),
+    ("target-cpu=native", &["build"], &[("RUSTFLAGS", "-C target-cpu=native")], "true false"),
+    ("release", &["build", "--release"], &[], "false false"),
+    ("release with fat LTO and one codegen unit", &["build", "--release"], &[("CARGO_PROFILE_RELEASE_LTO", "fat"), ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")], "false false"),
+  ];
+  for round in ["first", "second"] {
+    let hits = s.hits();
+    for (name, args, envs, expected) in cases {
+      s.clean_build(&ws, args, envs);
+      let profile = if args.contains(&"--release") { "release" } else { "debug" };
+      let out = s.command(&ws.join("target").join(profile).join("app").to_string_lossy(), &ws).output().unwrap();
+      assert_eq!(text(&out.stdout).trim(), expected, "{name}, {round} round");
+    }
+    if round == "second" {
+      assert!(s.hits() > hits, "the second round comes from the store");
     }
   }
 }
