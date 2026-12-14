@@ -282,6 +282,25 @@ mod pruning {
   }
 
   #[tokio::test(flavor = "multi_thread")]
+  async fn a_file_many_requests_ask_for_at_once_is_hashed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let rlib = root.join("libbig-0123456789abcdef.rlib");
+    fs::write(&rlib, vec![7u8; 64 << 20]).unwrap();
+    let server = tokio::spawn(serve(ServerOptions { prune: None, ..options(&root, Duration::from_secs(3600)) }));
+    stats(&state).await;
+
+    let asks: Vec<_> = (0..16).map(|_| tokio::spawn(ask(state.clone(), Request::Digest { paths: vec![rlib.clone()] }))).collect();
+    for asked in asks {
+      assert!(matches!(asked.await.unwrap(), Response::Digests { ref digests } if digests[0].is_some()));
+    }
+    let after = stats(&state).await;
+    assert_eq!(after.digests_hashed, 1, "{after:?}");
+    server.abort();
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
   async fn the_server_prunes_its_roots_when_a_prune_is_due_and_not_before() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

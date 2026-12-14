@@ -90,9 +90,13 @@ async fn scheduled_prune(state_dir: PathBuf, schedule: PruneSchedule, threads: u
 /// `(path, length, mtime in ns, inode)`: a digest stays valid while all four match.
 type Stamp = (PathBuf, u64, i64, u64);
 
+/// A hash one request started that others asking for the same file wait on.
+type InFlight = Arc<tokio::sync::OnceCell<Option<[u8; 32]>>>;
+
 struct Shared {
   memo: Cache<Stamp, [u8; 32]>,
   hashers: Service<PathBuf, Option<[u8; 32]>>,
+  hashing: parking_lot::Mutex<std::collections::HashMap<Stamp, InFlight>>,
   started: Instant,
   last_request: parking_lot::Mutex<Instant>,
   hits: AtomicU64,
@@ -153,12 +157,22 @@ impl Shared {
       self.from_memo.fetch_add(1, Ordering::Relaxed);
       return Some(digest);
     }
-    let digest = self.hashers.call(path).await??;
-    self.hashed.fetch_add(1, Ordering::Relaxed);
-    if stamp(&key.0).as_ref() == Some(&key) {
-      self.memo.insert(key, digest, 1);
+    let flight = Arc::clone(self.hashing.lock().entry(key.clone()).or_default());
+    let digest = *flight
+      .get_or_init(|| async {
+        let digest = self.hashers.call(path).await.flatten()?;
+        self.hashed.fetch_add(1, Ordering::Relaxed);
+        if stamp(&key.0).as_ref() == Some(&key) {
+          self.memo.insert(key.clone(), digest, 1);
+        }
+        Some(digest)
+      })
+      .await;
+    let mut hashing = self.hashing.lock();
+    if hashing.get(&key).is_some_and(|current| Arc::ptr_eq(current, &flight)) {
+      hashing.remove(&key);
     }
-    Some(digest)
+    digest
   }
 
   async fn answer(self: &Arc<Self>, request: Request) -> Response {
@@ -233,6 +247,7 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
   let shared = Arc::new(Shared {
     memo,
     hashers: Service::new(options.threads, options.threads * 4, hash),
+    hashing: parking_lot::Mutex::new(std::collections::HashMap::new()),
     started: Instant::now(),
     last_request: parking_lot::Mutex::new(Instant::now()),
     hits: AtomicU64::new(0),
