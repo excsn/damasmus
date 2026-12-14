@@ -6,6 +6,7 @@ use damasmus::report::Summary;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
@@ -304,4 +305,70 @@ async fn a_run_is_refused_while_another_run_holds_the_state_dir() {
 
   drop(running);
   assert_eq!(dedup(&options(&f)).await.unwrap().swapped_files, 2);
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+  let mut out = Vec::new();
+  for entry in fs::read_dir(dir).unwrap().flatten() {
+    if entry.file_type().unwrap().is_dir() {
+      out.extend(files_under(&entry.path()));
+    } else {
+      out.push(entry.path());
+    }
+  }
+  out
+}
+
+#[test]
+fn a_dedup_killed_partway_leaves_every_file_whole_and_the_next_run_finishes_the_job() {
+  for at_first_temp in [true, false] {
+    let delay = if at_first_temp { "the first temp file" } else { "150 ms" };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let roots = root.join("roots");
+    let state = root.join("state");
+    for t in 0..3 {
+      let target = roots.join(format!("p{t}/target"));
+      cargo_target(&target);
+      for i in 0..400u32 {
+        let file = target.join(format!("debug/deps/libc{i}-0123456789abcdef.rlib"));
+        write(&file, &bytes((i % 200) as u8));
+        age(&file, 3600);
+      }
+    }
+    let run = || {
+      let mut command = Command::new(env!("CARGO_BIN_EXE_damasmus"));
+      command.args(["dedup", roots.to_str().unwrap()]).env("DAMASMUS_STATE_DIR", &state).env("DAMASMUS_CONFIG", root.join("config.yaml"));
+      command
+    };
+    let mut killed = run().stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    if at_first_temp {
+      let started = std::time::Instant::now();
+      while killed.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(30) {
+        if files_under(&roots).iter().any(|f| f.to_string_lossy().ends_with(".damasmus-tmp")) {
+          break;
+        }
+      }
+    } else {
+      std::thread::sleep(Duration::from_millis(150));
+    }
+    let _ = killed.kill();
+    let _ = killed.wait();
+
+    let whole = |when: &str| {
+      for file in files_under(&roots).iter().filter(|f| f.extension().is_some_and(|e| e == "rlib")) {
+        let i: u32 = file.file_name().unwrap().to_string_lossy()[4..].split('-').next().unwrap().parse().unwrap();
+        assert_eq!(fs::read(file).unwrap(), bytes((i % 200) as u8), "{} {when}, killed at {delay}", file.display());
+      }
+    };
+    whole("after the kill");
+    let finished = run().output().unwrap();
+    let said = String::from_utf8_lossy(&finished.stdout).into_owned();
+    assert!(finished.status.success() && said.contains("Errors: 0"), "the next run, killed at {delay}:\n{said}{}", String::from_utf8_lossy(&finished.stderr));
+    whole("after the next run");
+    let temps: Vec<_> = files_under(&roots).into_iter().filter(|f| f.to_string_lossy().ends_with(".damasmus-tmp")).collect();
+    assert!(temps.is_empty(), "temp files left after the next run, killed at {delay}: {temps:?}");
+    let again = run().output().unwrap();
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Would replace 0 files") || String::from_utf8_lossy(&again.stdout).contains("Replaced 0 files"), "a third run still has work:\n{}", String::from_utf8_lossy(&again.stdout));
+  }
 }

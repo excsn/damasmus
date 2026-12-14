@@ -723,3 +723,42 @@ fn flags_and_profile_settings_never_get_a_compile_made_under_other_ones() {
     }
   }
 }
+
+#[test]
+fn dedup_of_target_dirs_cargo_built_without_the_wrapper_keeps_them_fresh() {
+  let s = Sandbox::new();
+  let dirs: Vec<PathBuf> = ["a", "b"].iter().map(|name| s.workspace(name, &app(SERDE_DEPS, SERDE_MAIN))).collect();
+  let plain = |dir: &Path| {
+    let out = s.command("cargo", dir).env("RUSTC_WRAPPER", "").args(["build", "--offline", "-v"]).output().unwrap();
+    (out.status.success(), text(&out.stderr))
+  };
+  for dir in &dirs {
+    let (built, said) = plain(dir);
+    if !built && said.contains("--offline") {
+      return skip("dedup_of_target_dirs_cargo_built_without_the_wrapper_keeps_them_fresh", "its pinned crates are not in the local registry cache");
+    }
+    assert!(built, "{said}");
+  }
+  let roots = [dirs[0].to_str().unwrap(), dirs[1].to_str().unwrap()];
+  let dedup = |extra: &[&str]| {
+    let mut args = vec!["dedup", "--min-age-secs", "0"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&roots);
+    let out = s.damasmus(&s.root, &args);
+    let said = text(&out.stdout);
+    assert!(out.status.success() && said.contains("Errors: 0"), "dedup {extra:?}:\n{said}{}", text(&out.stderr));
+    said
+  };
+  let planned = dedup(&["--dry-run"]);
+  assert!(!planned.contains("Would replace 0 files"), "two plain builds of one workspace hold no duplicates:\n{planned}");
+  let done = dedup(&[]);
+  assert!(done.contains("Replaced ") && !done.contains("Replaced 0 files"), "{done}");
+  assert!(dedup(&[]).contains("Replaced 0 files"), "a second run still had work");
+  for dir in &dirs {
+    let (built, said) = plain(dir);
+    assert!(built, "{said}");
+    let again = recompiled(&said);
+    assert!(again.is_empty(), "{} after dedup compiled {again:?}", dir.display());
+    assert_eq!(s.run(dir, "app"), "7");
+  }
+}
