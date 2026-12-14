@@ -1,10 +1,9 @@
 use crate::clone;
 use crate::journal::Journal;
-use crate::measure::{Digest, FileAt, FileEntry, ScanError, measure_with_memo};
+use crate::measure::{FileAt, FileEntry, ScanError, measure_with_memo};
 use crate::memo::{Memo, MemoRecord};
 use crate::pool::Pool;
 
-use std::collections::HashMap;
 use std::fs::{self, FileTimes, Permissions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -201,23 +200,14 @@ pub async fn dedup(options: &DedupOptions) -> io::Result<DedupReport> {
   drop(memo);
   report.errors.append(&mut m.errors);
 
-  let mut groups: HashMap<(u64, Digest), Vec<FileAt>> = HashMap::new();
-  for (&at, &digest) in &m.hashes {
-    groups.entry((m.file(at).len, digest)).or_default().push(at);
-  }
-
   let now_ns = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(i64::MAX, |d| d.as_nanos() as i64);
   let min_age_ns = options.min_age.as_nanos() as i64;
 
   let mut swaps = Vec::new();
-  for (_, mut members) in groups {
-    if members.len() < 2 {
-      continue;
-    }
+  for members in m.duplicate_groups() {
     report.duplicate_groups += 1;
-    members.sort_by(|a, b| m.file(*a).path.cmp(&m.file(*b).path));
     let keep = m.file(members[0]);
     for &at in &members[1..] {
       let file = m.file(at);

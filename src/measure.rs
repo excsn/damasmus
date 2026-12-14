@@ -85,7 +85,9 @@ pub struct Measurement {
   pub targets: Vec<TargetDir>,
   /// BLAKE3 of each shareable file whose size another shareable file also has.
   pub hashes: HashMap<FileAt, Digest>,
-  /// Files the memo says a dedup run already replaced with a clone.
+  /// Duplicates that already share all their blocks with a clone: a dedup run's, or a cache
+  /// hit's restored from the store. Where the platform cannot say, the ones the memo says a
+  /// dedup run replaced.
   pub cloned: HashSet<FileAt>,
   /// Files hashed by this run rather than answered from the memo.
   pub hashed_now: usize,
@@ -200,6 +202,18 @@ pub async fn measure_with_memo(roots: &[PathBuf], threads: usize, memo: Option<&
     }
   }
 
+  for at in m.duplicate_groups().into_iter().flatten() {
+    match crate::space::private_size(&m.file(at).path) {
+      Ok(Some(0)) => {
+        m.cloned.insert(at);
+      }
+      Ok(Some(_)) => {
+        m.cloned.remove(&at);
+      }
+      Ok(None) | Err(_) => {}
+    }
+  }
+
   shut(pool).await?;
   Ok(m)
 }
@@ -258,5 +272,26 @@ impl Measurement {
 
   pub fn file(&self, at: FileAt) -> &FileEntry {
     &self.targets[at.0].files[at.1]
+  }
+
+  /// Each set of two or more files with the same length and digest, the copy to keep first:
+  /// the first by path among those in [`Measurement::cloned`], else the first by path. The
+  /// rest follow by path.
+  pub fn duplicate_groups(&self) -> Vec<Vec<FileAt>> {
+    let mut groups: HashMap<(u64, Digest), Vec<FileAt>> = HashMap::new();
+    for (&at, &digest) in &self.hashes {
+      groups.entry((self.file(at).len, digest)).or_default().push(at);
+    }
+    groups
+      .into_values()
+      .filter(|members| members.len() > 1)
+      .map(|mut members| {
+        members.sort_by(|a, b| self.file(*a).path.cmp(&self.file(*b).path));
+        if let Some(shared) = members.iter().position(|at| self.cloned.contains(at)) {
+          members[..=shared].rotate_right(1);
+        }
+        members
+      })
+      .collect()
   }
 }

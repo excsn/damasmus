@@ -128,6 +128,51 @@ async fn second_run_swaps_nothing_and_measure_stops_counting_clones() {
   assert_eq!(m.hashed_now, 0, "memo should have answered every hash");
 }
 
+/// Replaces `paths` with clones of one copy outside the roots, as a cache hit restores them
+/// from the store.
+#[cfg(target_os = "macos")]
+fn restored_from_store(f: &Fixture, paths: &[&Path]) {
+  let stored = f._dir.path().join("store/libserde.rlib");
+  write(&stored, &bytes(7));
+  for path in paths {
+    fs::remove_file(path).unwrap();
+    damasmus::clone::clone_file(&stored, path).unwrap();
+    age(path, 3600);
+  }
+}
+
+#[cfg(target_os = "macos")]
+async fn summary(f: &Fixture) -> Summary {
+  let memo = Memo::load(&f.state).unwrap_or_else(|_| Memo::empty());
+  Summary::new(&measure_with_memo(std::slice::from_ref(&f.root), 2, Some(&memo)).await.unwrap())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn files_a_cache_hit_restored_as_clones_count_as_already_cloned() {
+  let f = fixture();
+  restored_from_store(&f, &[&f.a, &f.b, &f.c]);
+
+  assert_eq!(summary(&f).await.reclaimable_bytes, 0);
+  let report = dedup(&DedupOptions { dry_run: true, ..options(&f) }).await.unwrap();
+  assert_eq!((report.swapped_files, report.already_cloned), (0, 2), "{report:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_copy_beside_restored_clones_is_replaced_by_a_clone_of_one_of_them() {
+  let f = fixture();
+  restored_from_store(&f, &[&f.b, &f.c]);
+  let before_a = fs::metadata(&f.a).unwrap().ino();
+
+  assert_eq!(summary(&f).await.reclaimable_bytes, SIZE as u64);
+  let report = dedup(&options(&f)).await.unwrap();
+  assert_eq!((report.swapped_files, report.swapped_bytes, report.already_cloned), (1, SIZE as u64, 1), "{report:?}");
+  assert_ne!(fs::metadata(&f.a).unwrap().ino(), before_a, "a was the only copy of its own");
+  assert_eq!(damasmus::space::private_size(&f.a).unwrap(), Some(0));
+  assert_eq!(fs::read(&f.a).unwrap(), bytes(7));
+}
+
 #[tokio::test]
 async fn recently_written_files_are_left_alone() {
   let f = fixture();

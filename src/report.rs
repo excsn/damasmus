@@ -1,4 +1,4 @@
-use crate::measure::{Category, Digest, FileAt, Measurement};
+use crate::measure::{Category, Measurement};
 use crate::walk;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,17 +49,9 @@ impl Summary {
     }
     s.by_target.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut groups: HashMap<(u64, Digest), Vec<FileAt>> = HashMap::new();
-    for (&at, &hash) in &m.hashes {
-      groups.entry((m.targets[at.0].files[at.1].len, hash)).or_default().push(at);
-    }
-
     let mut by_crate: HashMap<String, u64> = HashMap::new();
-    for ((len, _), mut members) in groups {
-      if members.len() < 2 {
-        continue;
-      }
-      members.sort();
+    for members in m.duplicate_groups() {
+      let len = m.file(members[0]).len;
       let uncloned = members[1..].iter().filter(|at| !m.cloned.contains(at)).count() as u64;
       let saved = uncloned * len;
       s.duplicate_groups += 1;
