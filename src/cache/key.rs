@@ -39,10 +39,15 @@ impl Digests for Direct {
   fn digest(&self, path: &Path) -> io::Result<Digest> {
     let started = std::time::Instant::now();
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(std::fs::File::open(path)?)?;
+    hasher.update_reader(std::fs::File::open(path).map_err(|e| named(path, e))?).map_err(|e| named(path, e))?;
     super::telemetry::hashed_here(started);
     Ok(*hasher.finalize().as_bytes())
   }
+}
+
+/// `e` with `path` in front of its message.
+fn named(path: &Path, e: io::Error) -> io::Error {
+  io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 /// What a dep-info file says a compile read.
@@ -142,7 +147,7 @@ fn find_rule_colon(line: &str) -> Option<usize> {
 /// `rustc -vV`, cached in the state dir by the binary's path, size and mtime.
 pub fn rustc_version(rustc: &Path, state_dir: &Path) -> io::Result<Vec<u8>> {
   let resolved = which(rustc).unwrap_or_else(|| rustc.to_path_buf());
-  let meta = std::fs::metadata(&resolved)?;
+  let meta = std::fs::metadata(&resolved).map_err(|e| named(&resolved, e))?;
   let id = blake3::hash(
     format!(
       "{}\0{}\0{:?}",
@@ -286,8 +291,8 @@ fn path_digest(path: &Path, digests: &dyn Digests) -> io::Result<Digest> {
     let mut files = Vec::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
-      for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
+      for entry in std::fs::read_dir(&dir).map_err(|e| named(&dir, e))? {
+        let entry = entry.map_err(|e| named(&dir, e))?;
         if entry.file_type()?.is_dir() {
           pending.push(entry.path());
         } else {
@@ -514,6 +519,15 @@ pub fn from_manifest(files: Vec<PathBuf>, env_names: Vec<String>) -> DepInfo {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_file_that_cannot_be_hashed_is_named_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("deps/libgone-0123456789abcdef.rlib");
+    let error = Direct.digest(&missing).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains(&*missing.to_string_lossy()), "{error}");
+  }
 
   #[test]
   fn dep_info_lists_sources_and_env_without_outputs() {
