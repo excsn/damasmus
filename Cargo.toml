@@ -2,7 +2,7 @@
 name = "damasmus"
 version = "0.11.0"
 edition = "2024"
-description = "A rustc cache shared by every project and checkout on the machine, plus a Cargo target dir deduplicator that replaces identical build artifacts with copy-on-write clones."
+description = "One rustc cache and cleanup tool for every Rust project on the machine. It caches compiles across projects and checkouts, deduplicates Cargo target dirs with copy-on-write clones and prunes what recent builds no longer use."
 rust-version = "1.95"
 license = "MPL-2.0"
 authors = ["Excerion Sun <dev@excsn.com>"]
