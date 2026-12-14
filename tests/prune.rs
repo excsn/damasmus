@@ -232,6 +232,33 @@ async fn units_are_left_alone_while_the_last_build_stopped_halfway() {
   assert_eq!(present(&b, &STALE), [true; 7], "leaf names a fingerprint of mid that no unit has, so what leaf needs is not known");
 }
 
+/// A compile that fails leaves the unit's fingerprint file empty.
+#[tokio::test]
+async fn a_unit_whose_last_compile_failed_is_no_error_and_the_rest_is_pruned() {
+  let b = built();
+  let records = b.profile.join(".fingerprint/app-dddddddddddddddd");
+  write(&records.join("bin-app.json"), b"{\"rustc\":1,\"deps\":[[20,\"dep\",false,20]],\"local\":[]}");
+  write(&records.join("bin-app"), b"");
+  write(&records.join("output-bin-app"), b"{\"$message_type\":\"diagnostic\",\"message\":\"cannot find crate\"}");
+
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert_eq!((done.unsettled_targets, done.removed_artifact_units), (0, 2), "{done:?}");
+  assert_eq!(present(&b, &STALE), [false; 7]);
+  assert!(records.exists(), "the failed unit is what the last build compiled");
+}
+
+#[tokio::test]
+async fn a_dependency_whose_last_compile_failed_leaves_units_alone_like_a_build_that_stopped_halfway() {
+  let b = built();
+  write(&b.profile.join(".fingerprint/mid-bbbbbbbbbbbbbbbb/lib-x"), b"");
+
+  let report = prune(&options(&b.root)).await.unwrap();
+  assert!(report.errors.is_empty(), "{:?}", report.errors);
+  assert_eq!((report.unsettled_targets, report.removed_artifact_units), (1, 0), "{report:?}");
+  assert_eq!(present(&b, &STALE), [true; 7]);
+}
+
 const HOUR: u64 = 3600;
 
 /// Records builds in a target dir as the wrapper does, one started each given number of

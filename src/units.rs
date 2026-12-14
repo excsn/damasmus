@@ -5,7 +5,8 @@
 //! `deps/` and its directory in `build/`. A unit's `<kind>-<target>` file holds its
 //! fingerprint as 16 hex digits and `<kind>-<target>.json` lists the fingerprint of each
 //! dependency as it was when the unit was last compiled. Cargo removes the first before it
-//! compiles a unit and writes both when the compile succeeds.
+//! compiles a unit and writes both when the compile succeeds. A compile that fails leaves the
+//! first empty, which counts as no fingerprint.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -135,6 +136,9 @@ impl Units {
           } else if path.with_added_extension("json").is_file() {
             let fingerprint = std::fs::read_to_string(&path)?;
             let fingerprint = fingerprint.trim();
+            if fingerprint.is_empty() {
+              continue;
+            }
             if fingerprint.len() != 16 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
               return Err(invalid(&path, "not a fingerprint"));
             }
