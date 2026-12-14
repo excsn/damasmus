@@ -762,3 +762,75 @@ fn dedup_of_target_dirs_cargo_built_without_the_wrapper_keeps_them_fresh() {
     assert_eq!(s.run(dir, "app"), "7");
   }
 }
+
+fn slow_macro_workspace(s: &Sandbox) -> PathBuf {
+  s.workspace("ws", &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\", \"slow\"]\nresolver = \"2\"\n".into()),
+    ("app/Cargo.toml", manifest("app", "lib = { path = \"../lib\" }", "")),
+    ("app/src/main.rs", "fn main() { println!(\"{}\", lib::n()); }\n".into()),
+    ("lib/Cargo.toml", manifest("lib", "slow = { path = \"../slow\" }", "")),
+    ("lib/src/lib.rs", "slow::slowly!();\npub fn n() -> u8 { 9 }\n".into()),
+    ("slow/Cargo.toml", manifest("slow", "", "[lib]\nproc-macro = true\n")),
+    ("slow/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro]\npub fn slowly(_: TokenStream) -> TokenStream { std::thread::sleep(std::time::Duration::from_millis(2500)); TokenStream::new() }\n".into()),
+  ])
+}
+
+#[test]
+fn the_heartbeat_reaches_cargo_output_while_a_compile_runs_and_not_without_the_setting() {
+  const HEARTBEAT: &str = "damasmus: rustc is still running for lib";
+  let s = Sandbox::new();
+  let ws = slow_macro_workspace(&s);
+  let build = |envs: &[(&str, &str)]| {
+    let _ = std::fs::remove_dir_all(ws.join("target"));
+    let out = s.command("cargo", &ws).args(["build", "--offline"]).envs(envs.iter().copied()).output().unwrap();
+    let said = text(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(s.run(&ws, "app"), "9");
+    said
+  };
+  let silent = build(&[]);
+  assert!(!silent.contains("damasmus:"), "without the setting:\n{silent}");
+  let missed = build(&[("DAMASMUS_HEARTBEAT_SECS", "1"), ("DAMASMUS_STORE", s.root.join("other-store").to_str().unwrap())]);
+  assert!(missed.contains(HEARTBEAT), "a 2.5 s compile with a 1 s heartbeat:\n{missed}");
+  let hit = build(&[("DAMASMUS_HEARTBEAT_SECS", "1"), ("DAMASMUS_STORE", s.root.join("other-store").to_str().unwrap())]);
+  assert!(!hit.contains(HEARTBEAT), "a hit runs no rustc for lib:\n{hit}");
+}
+
+#[tokio::test]
+async fn the_size_cap_removes_what_only_older_builds_used_and_the_newest_build_stays_fresh() {
+  use damasmus::prune::{PruneOptions, Rule, prune};
+  let s = Sandbox::new();
+  let ws = s.workspace("ws", &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n".into()),
+    ("app/Cargo.toml", manifest("app", "lib = { path = \"../lib\" }", "[features]\nx = [\"lib/x\"]\ny = [\"lib/y\"]\n")),
+    ("app/src/main.rs", "fn main() { println!(\"{}\", lib::word()); }\n".into()),
+    ("lib/Cargo.toml", manifest("lib", SERDE_DEPS, "[features]\nx = []\ny = []\n")),
+    ("lib/src/lib.rs", "#[derive(serde::Serialize)] pub struct S;\npub fn word() -> String { format!(\"{} {}\", cfg!(feature = \"x\"), cfg!(feature = \"y\")) }\n".into()),
+  ]);
+  let Some(_) = s.first_build("the_size_cap_removes_what_only_older_builds_used_and_the_newest_build_stays_fresh", &ws, &["build"]) else { return };
+  s.build(&ws, &["build", "--features", "x"]);
+  s.build(&ws, &["build", "--features", "y"]);
+  s.build(&ws, &["build", "--features", "x,y"]);
+  let size = |dir: &Path| -> u64 {
+    fn walk(dir: &Path) -> u64 {
+      std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| if e.file_type().unwrap().is_dir() { walk(&e.path()) } else { e.metadata().unwrap().len() }).sum()
+    }
+    walk(dir)
+  };
+  let before = size(&ws.join("target"));
+  let done = prune(&PruneOptions {
+    roots: vec![ws.join("target")],
+    threads: 2,
+    keep_builds: 8,
+    fallback: Duration::from_secs(14 * 24 * 3600),
+    max_size: Some(before / 2),
+    dry_run: false,
+  })
+  .await
+  .unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert!(done.rule(Rule::SizeCap).0 > 0 || done.capped_incremental_units > 0, "a cap of half the size removed nothing: {done:?}");
+  assert!(size(&ws.join("target")) < before);
+  s.assert_fresh(&ws, &["build", "--features", "x,y"], "the size cap");
+  assert_eq!(s.run(&ws, "app"), "true true");
+}
