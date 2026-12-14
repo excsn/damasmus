@@ -438,7 +438,7 @@ damasmus server --idle-secs 3600
 
 Wrappers start the server when none answers and it exits after 30 idle minutes. `--idle-secs 0` keeps it running, which is how `install --server` runs it. Beside answering wrappers it runs store GC every 10 minutes and [prunes the target dirs builds ran in](#pruning-on-a-schedule). It holds file digests in memory, keyed by path, length, mtime and inode, so each dependency's rlib is hashed once rather than on every compile that uses it. A wrapper that cannot reach a server hashes the files itself, so a missing or failed server never fails a build. After a started server never answers, wrappers skip starting another for 30 s.
 
-The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`.
+The server's log is configured by a fibre_logging file at `~/.config/damasmus/logging.yaml` or the path in `DAMASMUS_LOG_CONFIG`. Without one it logs info and above to stdout, which `install --server` sends to `~/Library/Logs/damasmus.log` on macOS and `~/.local/state/damasmus/damasmus.log` on Linux. Each store GC and each scheduled prune logs a line with what it removed.
 
 ## Using the Cache in CI and Containers
 

@@ -191,6 +191,28 @@ fn idle_secs_zero_keeps_the_server_running() {
   assert!(exited.is_none(), "the server exited with --idle-secs 0: {exited:?}");
 }
 
+#[test]
+fn with_no_logging_config_the_server_logs_to_stdout() {
+  let f = fixture_at(None);
+  let child = Command::new(DAMASMUS)
+    .args(["server", "--idle-secs", "0"])
+    .env("DAMASMUS_STORE", &f.store)
+    .env("DAMASMUS_STATE_DIR", &f.state)
+    .env("DAMASMUS_LOG_CONFIG", f.root.join("no-logging.yaml"))
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while status(&f).is_none() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  let _ = damasmus(&f, &["server", "--stop"]);
+  let out = child.wait_with_output().unwrap();
+  let said = String::from_utf8_lossy(&out.stdout);
+  assert!(said.contains("damasmus server listening"), "stdout: {said}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 mod pruning {
   use super::*;
   use damasmus::cache::client::Client;

@@ -134,6 +134,10 @@ enum CacheCommand {
   },
 }
 
+/// The server's logging when no fibre_logging file is configured: info and above to stdout,
+/// which `install --server` sends to the supervisor's log.
+const CONSOLE_LOGGING: &str = "version: 1\nappenders:\n  console:\n    kind: console\n    encoder:\n      kind: pattern\n      pattern: \"[%d] %p %t - %m%n\"\nloggers:\n  root:\n    level: info\n    appenders: [console]\n";
+
 /// The directories a command that needs none named works on: the ones given, else `roots`
 /// from the config with every target dir a build has recorded, else the current directory.
 /// It says so on stderr when it falls back to the current directory.
@@ -288,11 +292,15 @@ async fn run(cli: Cli) -> Result<(), String> {
       let log_config = std::env::var_os("DAMASMUS_LOG_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| damasmus::config::expand("~/.config/damasmus/logging.yaml"));
-      let _logging = if log_config.is_file() {
-        Some(fibre_logging::init::init_from_file(&log_config).map_err(|e| e.to_string())?)
+      let log_config = if log_config.is_file() {
+        log_config
       } else {
-        None
+        let console = state_dir.join("logging.yaml");
+        std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        std::fs::write(&console, CONSOLE_LOGGING).map_err(|e| format!("{}: {e}", console.display()))?;
+        console
       };
+      let _logging = fibre_logging::init::init_from_file(&log_config).map_err(|e| e.to_string())?;
       damasmus::server::serve(damasmus::server::ServerOptions {
         state_dir,
         store_dir: config.store_dir(),
