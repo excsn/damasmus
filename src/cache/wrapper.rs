@@ -133,8 +133,7 @@ pub struct Context {
 
 impl Context {
   pub fn from_env() -> io::Result<Self> {
-    let has_env = std::env::var_os("DAMASMUS_STATE_DIR").is_some() && std::env::var_os("DAMASMUS_STORE").is_some();
-    let config = if has_env { Config::default() } else { Config::load()? };
+    let config = Config::load()?;
     Ok(Self {
       state_dir: config.state_dir(),
       store: Store::new(config.store_dir()),
