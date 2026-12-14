@@ -134,6 +134,24 @@ async fn units_no_recent_compile_needed_are_removed_and_what_one_needs_is_kept()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn disk_freed_counts_blocks_two_removed_clones_share_once_in_a_real_run() {
+  const MIB: u64 = 1 << 20;
+  let b = built();
+  let first = b.profile.join("deps/libmid_build-ffffffffffffffff.rlib");
+  let second = b.profile.join("examples/demo-eeeeeeeeeeeeeeee");
+  write(&first, &[5u8; MIB as usize]);
+  fs::remove_file(&second).unwrap();
+  damasmus::clone::clone_file(&first, &second).unwrap();
+
+  let planned = prune(&PruneOptions { dry_run: true, ..options(&b.root) }).await.unwrap();
+  assert!(planned.disk_freed < MIB, "a dry run sees each clone as shared: {planned:?}");
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert!((MIB..2 * MIB).contains(&done.disk_freed), "{done:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn disk_freed_leaves_out_what_removed_files_share_with_the_store() {
   const MIB: u64 = 1 << 20;
   let b = built();
@@ -778,6 +796,7 @@ mod from_the_command_line {
     let said = text(&planned.stdout);
     assert!(planned.status.success(), "{}", text(&planned.stderr));
     assert!(said.contains("Would remove 1 of 2 incremental dirs, 1000 B\n  1 not rebuilt recently, 1000 B\n"), "{said}");
+    assert!(said.contains("Would free at least "), "a dry run cannot see blocks two removed clones share: {said}");
     assert!(!said.contains("Kept"), "{said}");
   }
 

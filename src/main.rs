@@ -520,7 +520,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       if r.removed_shadow_links > 0 {
         println!("{verb} {} leftover links in .damasmus, {}", r.removed_shadow_links, human(r.removed_shadow_bytes));
       }
-      let frees = if dry_run { "Would free" } else { "Freed" };
+      let frees = if dry_run { "Would free at least" } else { "Freed" };
       println!("{frees} {} of disk. What else it removes shares blocks with the cache store or other clones", human(r.disk_freed));
       if r.over_cap_targets > 0 {
         println!("Still over the size cap: {} target dirs", r.over_cap_targets);
