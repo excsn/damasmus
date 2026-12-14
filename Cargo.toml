@@ -1,6 +1,6 @@
 [package]
 name = "damasmus"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 description = "One rustc cache and cleanup tool for every Rust project on the machine. It caches compiles across projects and checkouts, deduplicates Cargo target dirs with copy-on-write clones and prunes what recent builds no longer use."
 rust-version = "1.95"
