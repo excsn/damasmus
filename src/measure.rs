@@ -98,12 +98,14 @@ enum Job {
   Find(PathBuf),
   List(PathBuf),
   Hash { at: FileAt, path: PathBuf },
+  Private { at: FileAt, path: PathBuf },
 }
 
 enum Done {
   Found(Vec<PathBuf>, Vec<ScanError>),
   Listed(PathBuf, Vec<FileEntry>, Vec<ScanError>),
   Hashed(FileAt, Result<Digest, ScanError>),
+  Private(FileAt, Option<u64>),
 }
 
 fn run(job: Job) -> Done {
@@ -117,6 +119,7 @@ fn run(job: Job) -> Done {
       Done::Listed(target, files, errors)
     }
     Job::Hash { at, path } => Done::Hashed(at, hash_file(&path).map_err(|e| ScanError::new(&path, e))),
+    Job::Private { at, path } => Done::Private(at, crate::space::private_size(&path).ok().flatten()),
   }
 }
 
@@ -202,15 +205,21 @@ pub async fn measure_with_memo(roots: &[PathBuf], threads: usize, memo: Option<&
     }
   }
 
-  for at in m.duplicate_groups().into_iter().flatten() {
-    match crate::space::private_size(&m.file(at).path) {
-      Ok(Some(0)) => {
+  let private_jobs = m
+    .duplicate_groups()
+    .into_iter()
+    .flatten()
+    .map(|at| Job::Private { at, path: m.file(at).path.clone() })
+    .collect();
+  for done in pool.run_all(private_jobs).await {
+    match done {
+      Done::Private(at, Some(0)) => {
         m.cloned.insert(at);
       }
-      Ok(Some(_)) => {
+      Done::Private(at, Some(_)) => {
         m.cloned.remove(&at);
       }
-      Ok(None) | Err(_) => {}
+      _ => {}
     }
   }
 
