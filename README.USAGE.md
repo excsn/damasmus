@@ -131,6 +131,7 @@ damasmus dedup --min-age-secs 1800
 * A file whose length, mtime or inode changed after it was hashed. Both files are checked again before the clone and before the rename.
 * A hard-linked file with a link outside the scanned target dirs, since replacing only some links frees nothing. When every link is known, each one is replaced.
 * Files on another volume than the kept copy.
+* A file that already shares all its blocks, such as one a cache hit restored from the store. Dedup keeps one of these as the copy the others clone, so restored files are left as they are. When two such files are clones of different copies, they are not merged, since the store almost always holds one of those copies and merging frees nothing.
 
 ## Pruning Target Dirs
 
@@ -157,8 +158,10 @@ Errors: 0
 The sizes are the files' lengths. A line before the errors says how much disk that frees, which leaves out the blocks a removed file shares with the cache store or other clones:
 
 ```text
-Would free 7.8 GiB of disk. What else it removes shares blocks with the cache store or other clones
+Would free at least 7.8 GiB of disk. What else it removes shares blocks with the cache store or other clones
 ```
+
+A dry run cannot tell when two files it would remove are clones of each other, so it counts neither and its figure is a lower bound. A real run counts their blocks once, when the second of them goes.
 
 Each unit removed is counted under the rule that removed it:
 
