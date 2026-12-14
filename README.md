@@ -8,6 +8,8 @@
 
 **Dedup freed 5.8 GiB across 29 target dirs on a working machine** without Cargo rebuilding anything afterwards.
 
+**Prune finds 7.8 GiB of disk to free across 29 target dirs on a working machine** after one day of recorded builds. It keeps everything the last 8 builds in each target dir need.
+
 ## Performance Highlights
 
 Apple M4 Pro, high power mode, rustc 1.98.1, sccache 0.18.0. Setup, cache counts, store size and dedup numbers are in [BENCHMARKS.md](BENCHMARKS.md).
