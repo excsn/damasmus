@@ -317,7 +317,7 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
               let ms = started.elapsed().as_millis() as u64;
               let freed = report.removed_bytes + report.removed_artifact_bytes + report.removed_object_bytes + report.removed_shadow_bytes;
               counters.prunes.fetch_add(1, Ordering::Relaxed);
-              counters.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
+              counters.pruned_bytes.fetch_add(report.disk_freed, Ordering::Relaxed);
               tracing::info!(
                 ms,
                 incremental = report.removed_units,
@@ -331,6 +331,7 @@ pub async fn serve(options: ServerOptions) -> io::Result<()> {
                 objects = report.removed_objects,
                 shadow_links = report.removed_shadow_links,
                 bytes = freed,
+                disk = report.disk_freed,
                 busy = report.busy_targets,
                 unsettled = report.unsettled_targets,
                 errors = report.errors.len(),

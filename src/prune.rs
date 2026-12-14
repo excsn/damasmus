@@ -76,6 +76,9 @@ pub struct PruneReport {
   /// Target dirs whose units were left alone because their last build stopped halfway and
   /// left a dependency that no unit can be found for, so what its units need is not known.
   pub unsettled_targets: usize,
+  /// What everything removed frees on disk: the blocks no file left behind shares, such as
+  /// the store's copy of a file a cache hit restored. Lengths where the platform cannot say.
+  pub disk_freed: u64,
   pub errors: Vec<ScanError>,
 }
 
@@ -126,14 +129,21 @@ fn cargo_locks(profiles: &[PathBuf]) -> Option<Vec<File>> {
 struct Freed {
   links_left: HashMap<(u64, u64), u64>,
   seen: HashSet<PathBuf>,
+  /// What the last names removed so far free on disk: their blocks no clone shares.
+  disk: u64,
 }
 
 impl Freed {
   /// The bytes removing one name of this file frees: its length when the name is the last.
-  fn name(&mut self, meta: &Metadata) -> u64 {
+  /// Adds what that frees on disk to [`Freed::disk`].
+  fn name(&mut self, path: &Path, meta: &Metadata) -> u64 {
     let left = self.links_left.entry((meta.dev(), meta.ino())).or_insert_with(|| meta.nlink());
     *left = left.saturating_sub(1);
-    if *left == 0 { meta.len() } else { 0 }
+    if *left > 0 {
+      return 0;
+    }
+    self.disk += crate::space::private_size(path).ok().flatten().unwrap_or(meta.len());
+    meta.len()
   }
 
   fn tree(&mut self, dir: &Path) -> io::Result<u64> {
@@ -143,7 +153,7 @@ impl Freed {
       bytes += if entry.file_type()?.is_dir() {
         self.tree(&entry.path())?
       } else {
-        self.name(&entry.metadata()?)
+        self.name(&entry.path(), &entry.metadata()?)
       };
     }
     Ok(bytes)
@@ -157,7 +167,7 @@ fn remove(path: &Path, dry_run: bool, freed: &mut Freed) -> io::Result<u64> {
     return Ok(0);
   }
   let meta = fs::symlink_metadata(path)?;
-  let bytes = if meta.is_dir() { freed.tree(path)? } else { freed.name(&meta) };
+  let bytes = if meta.is_dir() { freed.tree(path)? } else { freed.name(path, &meta) };
   if !dry_run {
     if meta.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
   }
@@ -572,7 +582,7 @@ fn cap_size(
     if *newest >= nanos(boundary) {
       continue;
     }
-    if !dry_run && let Err(e) = fs::remove_dir_all(dir) {
+    if let Err(e) = remove(dir, dry_run, freed) {
       report.errors.push(ScanError::new(dir, e));
       continue;
     }
@@ -629,6 +639,7 @@ pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
       report.by_builds_targets += 1;
     }
     let freed_before = freed_bytes(&report);
+    let mut freed = Freed::default();
     let since_ns = nanos(window.since);
     let mut kept_incremental: Vec<Incremental> = Vec::new();
     for (unit, (newest_ns, bytes)) in incremental {
@@ -637,9 +648,7 @@ pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
         kept_incremental.push((unit, newest_ns, bytes));
         continue;
       }
-      if !options.dry_run
-        && let Err(e) = std::fs::remove_dir_all(&unit)
-      {
+      if let Err(e) = remove(&unit, options.dry_run, &mut freed) {
         report.errors.push(ScanError::new(&unit, e));
         continue;
       }
@@ -647,7 +656,6 @@ pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
       report.removed_bytes += bytes;
     }
 
-    let mut freed = Freed::default();
     let (units, stale) = prune_artifacts(&target.path, &profiles, &window, options.dry_run, &mut freed, &mut report);
     if let (Some(cap), Some(units)) = (options.max_size, &units) {
       let size: u64 = target.files.iter().map(|file| file.len).sum();
@@ -660,6 +668,7 @@ pub async fn prune(options: &PruneOptions) -> io::Result<PruneReport> {
         }
       }
     }
+    report.disk_freed += freed.disk;
     if !options.dry_run
       && let Err(e) = crate::builds::trim(&target.path, options.keep_builds)
     {

@@ -154,6 +154,12 @@ Errors: 0
 
 `prune` removes what the last `prune.keepBuilds` builds (8 by default) in a target dir did not use. With no directories it covers `roots` and every target dir a build has run in. `--keep-builds`, `--fallback-days` and `--max-size-gib` override the config for one run and `--dry-run` reports what would go. Cargo rebuilds a removed unit when a build asks for it again. A library unit then comes back from the store as a hit.
 
+The sizes are the files' lengths. A line before the errors says how much disk that frees, which leaves out the blocks a removed file shares with the cache store or other clones:
+
+```text
+Would free 7.8 GiB of disk. What else it removes shares blocks with the cache store or other clones
+```
+
 Each unit removed is counted under the rule that removed it:
 
 ```text

@@ -132,6 +132,25 @@ async fn units_no_recent_compile_needed_are_removed_and_what_one_needs_is_kept()
   assert_eq!((done.busy_targets, done.unsettled_targets), (0, 0));
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn disk_freed_leaves_out_what_removed_files_share_with_the_store() {
+  const MIB: u64 = 1 << 20;
+  let b = built();
+  let stored = b._dir.path().join("store/libmid_build.rlib");
+  write(&stored, &[9u8; MIB as usize]);
+  let restored = b.profile.join("deps/libmid_build-ffffffffffffffff.rlib");
+  fs::remove_file(&restored).unwrap();
+  damasmus::clone::clone_file(&stored, &restored).unwrap();
+  write(&b.profile.join("examples/demo-eeeeeeeeeeeeeeee"), &[3u8; MIB as usize]);
+
+  let done = prune(&options(&b.root)).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert!(done.removed_artifact_bytes >= 2 * MIB, "{done:?}");
+  assert!((MIB..2 * MIB).contains(&done.disk_freed), "the clone of the store's copy frees nothing: {done:?}");
+  assert!(stored.exists());
+}
+
 #[tokio::test]
 async fn an_old_unit_no_later_compile_replaced_is_kept() {
   let b = built();
