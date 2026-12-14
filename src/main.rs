@@ -485,8 +485,16 @@ async fn run(cli: Cli) -> Result<(), String> {
         r.by_days_targets,
         fallback.as_secs() / 86_400
       );
-      println!("{verb} {} incremental units not rebuilt recently, {}", r.removed_units, human(r.removed_bytes));
-      println!("Kept {} units", r.kept_units);
+      println!("{verb} {} of {} incremental dirs, {}", r.removed_units, r.removed_units + r.kept_units, human(r.removed_bytes));
+      let capped = (r.capped_incremental_units, r.capped_incremental_bytes);
+      for (units, bytes, what) in [
+        (r.removed_units - capped.0, r.removed_bytes - capped.1, "not rebuilt recently"),
+        (capped.0, capped.1, "only older builds used, to stay under the size cap"),
+      ] {
+        if units > 0 {
+          println!("  {units} {what}, {}", human(bytes));
+        }
+      }
       println!("{verb} {} units, {}", r.removed_artifact_units, human(r.removed_artifact_bytes));
       for (rule, what) in [
         (damasmus::prune::Rule::Toolchain, "built by a toolchain no recent build used"),

@@ -44,10 +44,14 @@ pub enum Rule {
 /// What one [`prune`] removed. A dry run counts what it would remove.
 #[derive(Debug, Default)]
 pub struct PruneReport {
-  /// `incremental/<crate>-<hash>` directories removed.
+  /// `incremental/<crate>-<hash>` directories removed, those the size cap removed included.
   pub removed_units: usize,
   pub removed_bytes: u64,
+  /// `incremental/<crate>-<hash>` directories left in place.
   pub kept_units: usize,
+  /// The part of [`PruneReport::removed_units`] and its bytes the size cap removed.
+  pub capped_incremental_units: usize,
+  pub capped_incremental_bytes: u64,
   /// Units removed by one of the [`Rule`]s, each with its records in `.fingerprint/`, its
   /// files in `deps/` and `examples/` and its directory in `build/`.
   pub removed_artifact_units: usize,
@@ -575,6 +579,8 @@ fn cap_size(
     report.kept_units = report.kept_units.saturating_sub(1);
     report.removed_units += 1;
     report.removed_bytes += dir_bytes;
+    report.capped_incremental_units += 1;
+    report.capped_incremental_bytes += dir_bytes;
   }
 }
 

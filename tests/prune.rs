@@ -419,6 +419,22 @@ async fn over_the_size_cap_the_oldest_builds_go_first_and_the_newest_build_keeps
   }
 }
 
+#[tokio::test]
+async fn incremental_dirs_the_size_cap_removed_are_counted_apart_from_ones_not_rebuilt_recently() {
+  let dir = tempfile::tempdir().unwrap();
+  let (target, profile) = target_dir(dir.path());
+  named_unit(&profile, "app-aaaaaaaaaaaaaaaa", "app", 10, &[], 0);
+  let session = profile.join("incremental/old_test-1a2b3c/s-1/dep-graph.bin");
+  write(&session, &[1u8; 4000]);
+  age(&session, 25 * HOUR);
+  builds(&target, &[30 * HOUR, 20 * HOUR, HOUR]);
+
+  let done = prune(&PruneOptions { max_size: Some(100), ..options(dir.path()) }).await.unwrap();
+  assert!(done.errors.is_empty(), "{:?}", done.errors);
+  assert_eq!((done.removed_units, done.capped_incremental_units, done.capped_incremental_bytes, done.kept_units), (1, 1, 4000, 0), "{done:?}");
+  assert!(!session.exists());
+}
+
 mod with_cargo {
   use super::*;
   use std::path::PathBuf;
@@ -725,6 +741,25 @@ mod from_the_command_line {
     let done = damasmus(&state, &["prune"]);
     assert!(done.status.success(), "{}", text(&done.stderr));
     assert!(!object.exists());
+  }
+
+  #[test]
+  fn prune_says_how_many_of_the_incremental_dirs_it_removes_and_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let state = root.join("st");
+    let target = root.join("p/target");
+    write(&target.join("CACHEDIR.TAG"), CACHEDIR_TAG.as_bytes());
+    let old = target.join("debug/incremental/old_crate-1a2b3c/s-1/dep-graph.bin");
+    write(&old, &[1u8; 1000]);
+    age(&old, 30 * DAY);
+    write(&target.join("debug/incremental/new_crate-4d5e6f/s-1/dep-graph.bin"), &[1u8; 1000]);
+
+    let planned = damasmus(&state, &["prune", "--dry-run", target.to_str().unwrap()]);
+    let said = text(&planned.stdout);
+    assert!(planned.status.success(), "{}", text(&planned.stderr));
+    assert!(said.contains("Would remove 1 of 2 incremental dirs, 1000 B\n  1 not rebuilt recently, 1000 B\n"), "{said}");
+    assert!(!said.contains("Kept"), "{said}");
   }
 
   #[test]

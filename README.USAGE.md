@@ -145,8 +145,7 @@ A dry run on one target dir, 10 GiB after five hours of edits and rebuilds:
 
 ```text
 Judged 0 target dirs by their last 8 builds and 1 with no recorded build by 14 days
-Would remove 0 incremental units not rebuilt recently, 0 B
-Kept 42 units
+Would remove 0 of 42 incremental dirs, 0 B
 Would remove 0 units, 0 B
 Would remove 7033 object files no debug map names, 293.0 MiB
 Would remove 9435 leftover links in .damasmus, 1.6 GiB
@@ -222,6 +221,8 @@ prune:
 A target dir still above `maxSizeGib` after the other rules loses what only its oldest builds used. `prune` moves the start of what counts as recent forward one recorded build at a time and removes every unit and incremental unit no compile from there on needs, until the target dir fits. It never goes past the newest build, so what that build needs stays even when the target dir is still over the cap:
 
 ```text
+Removed 30 of 41 incremental dirs, 4.1 GiB
+  30 only older builds used, to stay under the size cap, 4.1 GiB
 Removed 12 units, 6.3 GiB
   12 only older builds used, to stay under the size cap, 6.3 GiB
 Still over the size cap: 1 target dirs
