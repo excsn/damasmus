@@ -186,3 +186,78 @@ fn install_and_uninstall_write_through_a_symlinked_cargo_config() {
   assert!(!removed.contains("rustc-wrapper"), "{removed}");
   assert!(removed.contains("git-fetch-with-cli = true"), "{removed}");
 }
+
+#[test]
+fn installing_again_from_another_path_keeps_the_wrapper_uninstall_restores() {
+  let f = fixture();
+  write_config(&f, &format!("[build]\nrustc-wrapper = \"{SCCACHE}\"\n"));
+  ok(damasmus(&f, &["install", "--replace"]));
+  let moved = f.home.join("bin/damasmus");
+  fs::create_dir_all(moved.parent().unwrap()).unwrap();
+  fs::copy(DAMASMUS, &moved).unwrap();
+  let moved_text = moved.canonicalize().unwrap().to_string_lossy().into_owned();
+  let run = |args: &[&str]| {
+    Command::new(&moved)
+      .args(args)
+      .env("HOME", &f.home)
+      .env("CARGO_HOME", &f.cargo_home)
+      .env("DAMASMUS_STATE_DIR", &f.state)
+      .env_remove("RUSTC_WRAPPER")
+      .output()
+      .unwrap()
+  };
+  ok(run(&["install"]));
+  assert_eq!(wrapper(&f), Some(moved_text));
+  ok(run(&["uninstall"]));
+  assert_eq!(wrapper(&f).as_deref(), Some(SCCACHE));
+}
+
+#[test]
+fn a_cargo_build_goes_through_the_wrapper_once_installed_and_not_after_uninstall() {
+  let f = fixture();
+  let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"));
+  let ws = f.home.join("ws");
+  for (path, text) in [
+    ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+    ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n"),
+    ("app/src/main.rs", "fn main() { println!(\"{}\", lib::n()); }\n"),
+    ("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("lib/src/lib.rs", "pub fn n() -> u8 { 3 }\n"),
+  ] {
+    fs::create_dir_all(ws.join(path).parent().unwrap()).unwrap();
+    fs::write(ws.join(path), text).unwrap();
+  }
+  let build = || {
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let out = Command::new("cargo")
+      .args(["build", "--offline"])
+      .current_dir(&ws)
+      .env("HOME", &f.home)
+      .env("CARGO_HOME", &f.cargo_home)
+      .env("RUSTUP_HOME", &rustup_home)
+      .env("DAMASMUS_STATE_DIR", &f.state)
+      .env("DAMASMUS_STORE", f.state.join("store"))
+      .env("DAMASMUS_MODE", "local")
+      .env("CARGO_TARGET_DIR", ws.join("target"))
+      .env_remove("RUSTC_WRAPPER")
+      .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  };
+  let compiles = || {
+    let stats = ok(damasmus(&f, &["cache", "stats"]));
+    ["Hits: ", "Misses: "]
+      .iter()
+      .map(|label| stats.lines().find_map(|line| line.strip_prefix(label)).and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0))
+      .sum::<u64>()
+  };
+
+  ok(damasmus(&f, &["install"]));
+  build();
+  let wrapped = compiles();
+  assert!(wrapped > 0, "the build did not go through the wrapper");
+  ok(damasmus(&f, &["uninstall"]));
+  build();
+  assert_eq!(compiles(), wrapped, "a build after uninstall went through the wrapper");
+}
