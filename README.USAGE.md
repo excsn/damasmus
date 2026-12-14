@@ -218,14 +218,13 @@ prune:
   maxSizeGib: 20
 ```
 
-A target dir still above `maxSizeGib` after the other rules loses what only its oldest builds used. `prune` moves the start of what counts as recent forward one recorded build at a time and removes every unit and incremental unit no compile from there on needs, until the target dir fits. It never goes past the newest build, so what that build needs stays even when the target dir is still over the cap:
+A target dir still above `maxSizeGib` after the other rules loses what only its oldest builds used. `prune` moves the start of what counts as recent forward one recorded build at a time and removes every unit and incremental unit no compile from there on needs, until the target dir fits. It never goes past the newest build, so what that build needs stays even when the target dir is still over the cap. The report then ends with `Still over the size cap: 1 target dirs`. A dry run on a 21.7 GiB target dir with a 15 GiB cap:
 
 ```text
-Removed 30 of 41 incremental dirs, 4.1 GiB
-  30 only older builds used, to stay under the size cap, 4.1 GiB
-Removed 12 units, 6.3 GiB
-  12 only older builds used, to stay under the size cap, 6.3 GiB
-Still over the size cap: 1 target dirs
+Would remove 66 of 130 incremental dirs, 6.4 GiB
+  66 only older builds used, to stay under the size cap, 6.4 GiB
+Would remove 75 units, 3.2 GiB
+  75 only older builds used, to stay under the size cap, 3.2 GiB
 ```
 
 Here a unit of the project's own goes too, such as a test binary the newest builds did not compile. Cargo builds it again when it is asked for. In a target dir with no recorded build each day after `fallbackDays` stands for a build. The size is the sum of file lengths, so clones from `dedup` count in full. `maxSizeGib: 0`, the default, is no cap.
